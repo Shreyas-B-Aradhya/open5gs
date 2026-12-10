@@ -494,6 +494,10 @@ void mme_state_operational(ogs_fsm_t *s, mme_event_t *e)
                 /* if the bearer is not a default bearer,
                  * just remove the bearer context */
                 mme_bearer_remove(bearer);
+
+                /* S10: a PDN waiting for its call to end to be re-anchored */
+                if (sess->s10_reanchor_pending)
+                    mme_s10_reanchor_next(mme_ue);
             }
 
         } else if (OGS_FSM_CHECK(&bearer->sm, esm_state_pdn_did_disconnect)) {
@@ -642,6 +646,13 @@ void mme_state_operational(ogs_fsm_t *s, mme_event_t *e)
             break;
         case OGS_DIAM_S6A_CMD_CODE_UPDATE_LOCATION:
             ogs_debug("OGS_DIAM_S6A_CMD_CODE_UPDATE_LOCATION");
+            if (mme_ue->s10.ulr_pending &&
+                mme_ue->nas_eps.type != MME_EPS_TYPE_ATTACH_REQUEST &&
+                mme_ue->nas_eps.type != MME_EPS_TYPE_TAU_REQUEST) {
+                /* after an S10 relocation: no attach/TAU to continue */
+                mme_s10_handle_ula(mme_ue, s6a_message);
+                break;
+            }
             emm_cause = mme_s6a_handle_ula(mme_ue, s6a_message);
             if (emm_cause != OGS_NAS_EMM_CAUSE_REQUEST_ACCEPTED) {
                 if (mme_ue->nas_eps.type == MME_EPS_TYPE_ATTACH_REQUEST) {
@@ -901,6 +912,15 @@ cleanup:
             mme_s10_handle_forward_relocation_response(
                     xact, &gtp_message.forward_relocation_response);
             break;
+        case OGS_GTP2_RELOCATION_CANCEL_REQUEST_TYPE:
+            mme_s10_handle_relocation_cancel_request(
+                    xact, gtp_message.h.teid,
+                    &gtp_message.relocation_cancel_request);
+            break;
+        case OGS_GTP2_RELOCATION_CANCEL_RESPONSE_TYPE:
+            mme_s10_handle_relocation_cancel_response(
+                    xact, &gtp_message.relocation_cancel_response);
+            break;
         case OGS_GTP2_FORWARD_RELOCATION_COMPLETE_NOTIFICATION_TYPE:
             mme_s10_handle_forward_relocation_complete_notification(
                     xact, gtp_message.h.teid,
@@ -1051,6 +1071,18 @@ cleanup:
             break;
         }
         ogs_pkbuf_free(pkbuf);
+        break;
+
+    case MME_EVENT_S10_TIMER:
+        mme_ue = mme_ue_find_by_id(e->mme_ue_id);
+        if (!mme_ue) {
+            ogs_error("S10 guard timer: UE context already removed");
+            break;
+        }
+        if (e->timer_id == MME_S10_TIMER_FWD)
+            mme_s10_target_forwarding_done(mme_ue);
+        else
+            mme_s10_handle_guard_expiry(mme_ue);
         break;
 
     case MME_EVENT_GN_TIMER:

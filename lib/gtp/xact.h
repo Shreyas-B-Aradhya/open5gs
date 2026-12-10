@@ -146,6 +146,9 @@ typedef struct ogs_gtp_xact_s {
 
 #define OGS_GTP_DELETE_INDIRECT_HANDOVER_COMPLETE 1
 #define OGS_GTP_DELETE_INDIRECT_HANDOVER_CANCEL 2
+#define OGS_GTP_DELETE_INDIRECT_S10_TARGET 3    /* TS 23.401 step 21a */
+#define OGS_GTP_DELETE_INDIRECT_S10_SOURCE 4    /* TS 23.401 step 20a */
+#define OGS_GTP_DELETE_INDIRECT_S10_CANCEL 5    /* source: relocation not completed */
     int             delete_indirect_action;
 
 #define OGS_GTP_CREATE_IN_ATTACH_REQUEST 1

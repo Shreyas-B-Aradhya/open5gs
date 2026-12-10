@@ -757,12 +757,21 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
             }
 
             if (MME_NEXT_GUTI_IS_AVAILABLE(mme_ue)) {
-                ogs_fatal("MME does not create new GUTI");
-                ogs_assert_if_reached();
-                OGS_FSM_TRAN(s, &emm_state_initial_context_setup);
-            } else {
-                OGS_FSM_TRAN(s, &emm_state_registered);
+                /*
+                 * A GUTI reallocation is still pending: the target MME
+                 * sent a GUTI Reallocation Command after an inter-MME
+                 * (S10) handover and the UE sent its TAU before answering
+                 * it. The new GUTI goes in the TAU Accept
+                 * (emm_build_tau_accept) and is confirmed by the TAU
+                 * Complete, or by a late GUTI Reallocation Complete.
+                 */
+                ogs_info("[%s] TAU while a GUTI reallocation is pending: "
+                        "new GUTI[G:%d,C:%d,M_TMSI:0x%x] in the TAU Accept",
+                        mme_ue->imsi_bcd,
+                        mme_ue->next.guti.mme_gid, mme_ue->next.guti.mme_code,
+                        mme_ue->next.guti.m_tmsi);
             }
+            OGS_FSM_TRAN(s, &emm_state_registered);
             break;
 
         case OGS_NAS_EPS_EXTENDED_SERVICE_REQUEST:
@@ -1001,6 +1010,23 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
         case OGS_NAS_EPS_ATTACH_COMPLETE:
             ogs_error("[%s] Attach complete in INVALID-STATE",
                         mme_ue->imsi_bcd);
+            break;
+
+        case OGS_NAS_EPS_GUTI_REALLOCATION_COMPLETE:
+            /* e.g. after an inter-MME S1 handover (S10) */
+            h.type = e->nas_type;
+            if (h.integrity_protected == 0) {
+                ogs_error("[%s] GUTI Reallocation Complete not integrity "
+                        "protected", mme_ue->imsi_bcd);
+                break;
+            }
+            if (MME_NEXT_GUTI_IS_AVAILABLE(mme_ue)) {
+                ogs_info("[%s] GUTI Reallocation Complete: "
+                        "GUTI[G:%d,C:%d,M_TMSI:0x%x]", mme_ue->imsi_bcd,
+                        mme_ue->next.guti.mme_gid, mme_ue->next.guti.mme_code,
+                        mme_ue->next.guti.m_tmsi);
+                mme_ue_confirm_guti(mme_ue);
+            }
             break;
 
         case OGS_NAS_EPS_TRACKING_AREA_UPDATE_COMPLETE:

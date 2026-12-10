@@ -582,7 +582,13 @@ ogs_pkbuf_t *mme_s11_build_delete_session_request(
          * its S5 path was switched to the target SGW (e.g. the UE attaches
          * again on this MME): the PGW session belongs to the source side.
          */
-        (sess->src.relocated && MME_S10_IS_TARGET(mme_ue)) ||
+        /*
+         * A session that arrived over S10 and whose S5 path was never
+         * switched here (relocation unfinished or abandoned): the PGW
+         * session belongs to the source side. src.relocated is cleared
+         * when the relocation completes (step 17).
+         */
+        sess->src.relocated ||
         /*
          * Source side of an S10 relocation (Handover Command sent): the
          * PGW session moves with the UE to the target SGW; deleting it

@@ -20,6 +20,7 @@
 #include <yaml.h>
 
 #include "context.h"
+#include "pfcp-path.h"
 
 static sgwc_context_t self;
 
@@ -608,6 +609,9 @@ int sgwc_bearer_remove(sgwc_bearer_t *bearer)
     ogs_assert(sess);
 
     ogs_list_remove(&sess->bearer_list, bearer);
+
+    /* not left behind in a pending PFCP modification's list */
+    sgwc_bearer_unlink_to_modify(bearer);
 
     sgwc_tunnel_remove_all(bearer);
 

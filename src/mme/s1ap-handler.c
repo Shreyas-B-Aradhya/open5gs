@@ -2069,6 +2069,28 @@ void s1ap_handle_ue_context_release_request(
         return;
     }
 
+    {
+        /*
+         * The target eNB gives up the UE it prepared for an S10 relocation
+         * (e.g. radio connection with UE lost: the UE never completed the
+         * access): the relocation is cancelled. Release it now rather than
+         * waiting for the guard timer.
+         */
+        mme_ue_t *s10_mme_ue = mme_ue_find_by_id(enb_ue->mme_ue_id);
+        if (s10_mme_ue && s10_mme_ue->enb_ue_id == enb_ue->id &&
+            s10_mme_ue->s10.state >= MME_S10_TGT_HO_REQUEST &&
+            s10_mme_ue->s10.state <= MME_S10_TGT_PREPARED) {
+            ogs_warn("[%s] Target eNB released the UE prepared for S10 "
+                    "relocation [Cause:%d/%d]: relocation cancelled",
+                    s10_mme_ue->imsi_bcd, Cause->present,
+                    (int)Cause->choice.radioNetwork);
+            mme_s10_target_fail(s10_mme_ue,
+                    OGS_GTP2_CAUSE_RELOCATION_FAILURE,
+                    "target eNB released the prepared UE");
+            return;
+        }
+    }
+
     enb_ue->relcause.group = Cause->present;
     enb_ue->relcause.cause = (int)Cause->choice.radioNetwork;
     mme_send_release_access_bearer_or_ue_context_release(enb_ue);
@@ -3405,6 +3427,16 @@ static void s1ap_handle_handover_required_s10(enb_ue_t *source_ue,
         ogs_error("mme_gtp_send_forward_relocation_request() failed");
         goto failure;
     }
+    /* Waiting for the Forward Relocation Response (cancellable) */
+    mme_ue->s10.state = MME_S10_SRC_REQUESTED;
+    mme_ue->s10.gnode = &peer->gnode;
+    mme_ue->s10.peer_teid = 0;
+    /*
+     * Source guard: if the UE has not arrived on the target (Forward
+     * Relocation Complete Notification) in this time, the relocation is
+     * cancelled and the UE stays on this MME (mme_s10_source_abort()).
+     */
+    ogs_timer_start(mme_ue->s10.guard, MME_S10_GUARD_DURATION);
     return;
 
 failure:
@@ -3513,6 +3545,10 @@ static void s1ap_handle_handover_required_intralte(enb_ue_t *source_ue,
         ogs_expect(r == OGS_OK);
         return;
     }
+
+    /* Forwarding tunnels of a previous S10 handover still pending */
+    if (mme_ue->s10.fwd && mme_ue->s10.fwd->running)
+        mme_s10_target_forwarding_done(mme_ue);
 
     if (target_enb == NULL) {
         /* Target eNB belongs to another MME: relocate via S10 */
@@ -4204,11 +4240,18 @@ void s1ap_handle_handover_cancel(mme_enb_t *enb, ogs_s1ap_message_t *message)
     {
         mme_ue_t *s10_mme_ue = mme_ue_find_by_id(source_ue->mme_ue_id);
         if (s10_mme_ue &&
-            (s10_mme_ue->s10.state == MME_S10_SRC_FORWARDING ||
+            (s10_mme_ue->s10.state == MME_S10_SRC_REQUESTED ||
+             s10_mme_ue->s10.state == MME_S10_SRC_FORWARDING ||
              s10_mme_ue->s10.state == MME_S10_SRC_PREPARED)) {
-            ogs_warn("[%s] Handover Cancel during S10 relocation",
-                    s10_mme_ue->imsi_bcd);
+            ogs_warn("[%s] Handover Cancel during S10 relocation state[%d]: "
+                    "Relocation Cancel to the target MME",
+                    s10_mme_ue->imsi_bcd, s10_mme_ue->s10.state);
             s10_mme_ue->s10.state = MME_S10_NONE;
+            if (s10_mme_ue->s10.guard)
+                ogs_timer_stop(s10_mme_ue->s10.guard);
+            /* TS 23.401 5.5.2.5: the target releases what it prepared */
+            r = mme_gtp_send_relocation_cancel_request(s10_mme_ue);
+            ogs_expect(r == OGS_OK);
             if (mme_ue_have_indirect_tunnel(s10_mme_ue) == true) {
                 r = mme_gtp_send_delete_indirect_data_forwarding_tunnel_request(
                         source_ue, s10_mme_ue,

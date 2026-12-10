@@ -20,6 +20,7 @@
 #include "ogs-sctp.h"
 
 #include "mme-context.h"
+#include "mme-s10-handler.h"
 #include "mme-event.h"
 #include "mme-timer.h"
 #include "nas-path.h"
@@ -1564,6 +1565,14 @@ int mme_context_parse_config(void)
                     ogs_yaml_iter_t s10_array;
                     ogs_yaml_iter_recurse(&mme_iter, &s10_array);
                     mme_context_parse_s10(&s10_array);
+                } else if (!strcmp(mme_key, "s10_reanchor_apn")) {
+                    const char *v = ogs_yaml_iter_value(&mme_iter);
+                    if (v) {
+                        ogs_cpystrn(self.s10_reanchor_apn, v,
+                                sizeof(self.s10_reanchor_apn));
+                        ogs_info("S10: re-anchor APN(s) after relocation [%s]",
+                                self.s10_reanchor_apn);
+                    }
                 } else if (!strcmp(mme_key, "gummei")) {
                     ogs_yaml_iter_t gummei_array, gummei_iter;
                     ogs_yaml_iter_recurse(&mme_iter, &gummei_array);
@@ -3930,6 +3939,22 @@ mme_ue_t *mme_ue_add(enb_ue_t *enb_ue)
     }
 
     /* Add All Timers */
+    mme_ue->s10.guard = ogs_timer_add(
+            ogs_app()->timer_mgr, mme_timer_s10_guard_expire,
+            OGS_UINT_TO_POINTER(mme_ue->id));
+    if (!mme_ue->s10.guard) {
+        ogs_error("ogs_timer_add() failed");
+        ogs_pool_id_free(&mme_ue_pool, mme_ue);
+        return NULL;
+    }
+    mme_ue->s10.fwd = ogs_timer_add(
+            ogs_app()->timer_mgr, mme_timer_s10_fwd_expire,
+            OGS_UINT_TO_POINTER(mme_ue->id));
+    if (!mme_ue->s10.fwd) {
+        ogs_error("ogs_timer_add() failed");
+        ogs_pool_id_free(&mme_ue_pool, mme_ue);
+        return NULL;
+    }
     mme_ue->t3413.timer = ogs_timer_add(
             ogs_app()->timer_mgr, mme_timer_t3413_expire,
             OGS_UINT_TO_POINTER(mme_ue->id));
@@ -4103,6 +4128,10 @@ void mme_ue_remove(mme_ue_t *mme_ue)
     /* Delete All Timers */
     CLEAR_MME_UE_ALL_TIMERS(mme_ue);
     ogs_timer_delete(mme_ue->t3413.timer);
+    if (mme_ue->s10.guard)
+        ogs_timer_delete(mme_ue->s10.guard);
+    if (mme_ue->s10.fwd)
+        ogs_timer_delete(mme_ue->s10.fwd);
     ogs_timer_delete(mme_ue->t3422.timer);
     ogs_timer_delete(mme_ue->t3450.timer);
     ogs_timer_delete(mme_ue->t3460.timer);
@@ -4617,11 +4646,65 @@ void enb_ue_associate_mme_ue(enb_ue_t *enb_ue, mme_ue_t *mme_ue)
      * this MME was prepared but not completed (e.g. it returned to the
      * source cell): the relocation is over, the sessions are this MME's.
      */
-    if (mme_ue && (mme_ue->s10.state == MME_S10_SRC_FORWARDING ||
-                mme_ue->s10.state == MME_S10_SRC_PREPARED)) {
+    if (mme_ue && enb_ue && mme_ue->enb_ue_id != enb_ue->id &&
+        (mme_ue->s10.state == MME_S10_SRC_REQUESTED ||
+         mme_ue->s10.state == MME_S10_SRC_FORWARDING ||
+         mme_ue->s10.state == MME_S10_SRC_PREPARED)) {
         ogs_warn("[%s] S10 relocation abandoned: UE back on this MME",
                 mme_ue->imsi_bcd);
+        /*
+         * The target MME is told at once (Relocation Cancel) instead of
+         * waiting for its guard timer, and the forwarding tunnels on the
+         * source SGW go; the sessions stay with the UE on this MME.
+         */
+        mme_s10_source_abort(mme_ue, "UE back on this MME");
+    }
+    /*
+     * Source side of a completed relocation still being released (the
+     * source eNB has not confirmed the UE Context Release, or the source
+     * sessions are being deleted) and the UE starts a new S1 connection
+     * on this MME: the UE is back here, the release must not go on and
+     * the context must not stay "in relocation" (it would refuse every
+     * later Handover Required with state[12]).
+     */
+    if (mme_ue && mme_ue->s10.state == MME_S10_SRC_COMPLETING &&
+        mme_ue->enb_ue_id != enb_ue->id) {
+        ogs_warn("[%s] S10 source release interrupted: UE starts a new S1 "
+                "connection on this MME", mme_ue->imsi_bcd);
+        if (mme_ue->s10.guard)
+            ogs_timer_stop(mme_ue->s10.guard);
         mme_ue->s10.state = MME_S10_NONE;
+        mme_ue_clear_indirect_tunnel(mme_ue);
+    }
+    /*
+     * The UE comes in with a new S1 connection (attach, TAU, Service
+     * Request) while a relocation to this MME was still unfinished: the
+     * relocation is over. Without this the context would stay "in
+     * relocation" and refuse every later handover.
+     */
+    if (mme_ue && mme_ue->s10.state >= MME_S10_TGT_CREATING &&
+        mme_ue->s10.state <= MME_S10_TGT_CLEANUP &&
+        mme_ue->enb_ue_id != enb_ue->id) {
+        ogs_warn("[%s] S10 relocation to this MME abandoned: UE starts a "
+                "new S1 connection", mme_ue->imsi_bcd);
+        {
+            /*
+             * A release of the abandoned target S1 context may still be
+             * pending with "remove the UE context" on completion: from now
+             * on only that S1 context goes, the UE context stays in use.
+             */
+            enb_ue_t *old_enb_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
+            if (old_enb_ue && old_enb_ue != enb_ue &&
+                old_enb_ue->ue_ctx_rel_action ==
+                    S1AP_UE_CTX_REL_UE_CONTEXT_REMOVE)
+                old_enb_ue->ue_ctx_rel_action =
+                    S1AP_UE_CTX_REL_S1_CONTEXT_REMOVE;
+        }
+        if (mme_ue->s10.guard)
+            ogs_timer_stop(mme_ue->s10.guard);
+        mme_ue->s10.xact_id = OGS_INVALID_POOL_ID;
+        mme_ue->s10.state = MME_S10_NONE;
+        mme_ue_clear_indirect_tunnel(mme_ue);
     }
 
     ogs_assert(mme_ue);

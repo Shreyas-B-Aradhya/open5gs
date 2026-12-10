@@ -758,8 +758,14 @@ int nas_eps_send_deactivate_bearer_context_request(mme_bearer_t *bearer)
         return OGS_NOTFOUND;
     }
 
-    esmbuf = esm_build_deactivate_bearer_context_request(
-            bearer, OGS_NAS_ESM_CAUSE_REGULAR_DEACTIVATION);
+    {
+        /* S10 re-anchoring asks the UE to re-establish the PDN (#39) */
+        mme_sess_t *dsess = mme_sess_find_by_id(bearer->sess_id);
+        esmbuf = esm_build_deactivate_bearer_context_request(bearer,
+                (dsess && dsess->deactivate_esm_cause) ?
+                    dsess->deactivate_esm_cause :
+                    OGS_NAS_ESM_CAUSE_REGULAR_DEACTIVATION);
+    }
     if (!esmbuf) {
         ogs_error("esm_build_deactivate_bearer_context_request() failed");
         return OGS_ERROR;
@@ -1034,5 +1040,30 @@ int nas_eps_send_downlink_nas_transport(
     rv = nas_eps_send_to_downlink_nas_transport(enb_ue, emmbuf);
     ogs_expect(rv == OGS_OK);
 
+    return rv;
+}
+
+int nas_eps_send_guti_reallocation_command(mme_ue_t *mme_ue)
+{
+    int rv;
+    enb_ue_t *enb_ue = NULL;
+    ogs_pkbuf_t *emmbuf = NULL;
+
+    ogs_assert(mme_ue);
+    enb_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
+    if (!enb_ue) {
+        ogs_error("[%s] S1 context has already been removed",
+                mme_ue->imsi_bcd);
+        return OGS_NOTFOUND;
+    }
+
+    emmbuf = emm_build_guti_reallocation_command(mme_ue);
+    if (!emmbuf) {
+        ogs_error("emm_build_guti_reallocation_command() failed");
+        return OGS_ERROR;
+    }
+
+    rv = nas_eps_send_to_downlink_nas_transport(enb_ue, emmbuf);
+    ogs_expect(rv == OGS_OK);
     return rv;
 }

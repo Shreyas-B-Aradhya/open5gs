@@ -29,6 +29,8 @@ extern "C" {
 int sgwc_pfcp_open(void);
 void sgwc_pfcp_close(void);
 
+void sgwc_bearer_link_to_modify(sgwc_bearer_t *bearer, ogs_pfcp_xact_t *xact);
+void sgwc_bearer_unlink_to_modify(sgwc_bearer_t *bearer);
 int sgwc_pfcp_send_bearer_to_modify_list(
         sgwc_sess_t *sess, ogs_pfcp_xact_t *xact);
 

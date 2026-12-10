@@ -627,8 +627,7 @@ void sgwc_s11_handle_modify_bearer_request(
                 sess->id, current_xact,
                 (unsigned long long)current_xact->modify_flags, bearer->ebi);
 
-        ogs_list_add(&current_xact->bearer_to_modify_list,
-                        &bearer->to_modify_node);
+        sgwc_bearer_link_to_modify(bearer, current_xact);
     }
 
     if (i == 0) {

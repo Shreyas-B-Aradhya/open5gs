@@ -50,6 +50,10 @@ ogs_pkbuf_t *mme_s10_build_forward_access_context_notification(
         uint8_t type, const uint8_t *container, int container_len);
 ogs_pkbuf_t *mme_s10_build_forward_access_context_acknowledge(
         uint8_t type, uint8_t cause_value);
+ogs_pkbuf_t *mme_s10_build_relocation_cancel_request(
+        uint8_t type, mme_ue_t *mme_ue);
+ogs_pkbuf_t *mme_s10_build_relocation_cancel_response(
+        uint8_t type, uint8_t cause_value);
 ogs_pkbuf_t *mme_s10_build_forward_relocation_complete_notification(
         uint8_t type);
 ogs_pkbuf_t *mme_s10_build_forward_relocation_complete_acknowledge(

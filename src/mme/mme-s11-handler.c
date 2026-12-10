@@ -598,6 +598,9 @@ void mme_s11_handle_create_session_response(
                 bearer, create_action);
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
+
+        /* S10: a re-anchored PDN is back; next configured APN, if any */
+        mme_s10_reanchor_next(mme_ue);
     } else if (create_action == OGS_GTP_CREATE_IN_S10_HANDOVER) {
 
         /* Step 4a: next PDN, or step 5 once every PDN is set up */
@@ -1993,6 +1996,31 @@ void mme_s11_handle_delete_indirect_data_forwarding_tunnel_response(
         ogs_error("MME-UE Context has already been removed");
         return;
     }
+
+    /*
+     * S10 relocation (steps 20a/b, 21a/b): only the forwarding tunnels are
+     * concerned. Never fall into the error handling below, which would
+     * delete the UE's sessions.
+     */
+    if (action == OGS_GTP_DELETE_INDIRECT_S10_TARGET ||
+        action == OGS_GTP_DELETE_INDIRECT_S10_SOURCE ||
+        action == OGS_GTP_DELETE_INDIRECT_S10_CANCEL) {
+        uint8_t c = OGS_GTP2_CAUSE_UNDEFINED_VALUE;
+        if (rsp->cause.presence && rsp->cause.data)
+            c = ((ogs_gtp2_cause_t *)rsp->cause.data)->value;
+        if (c == OGS_GTP2_CAUSE_REQUEST_ACCEPTED)
+            ogs_info("[%s] S10: indirect forwarding tunnels deleted on the "
+                    "%s SGW", mme_ue->imsi_bcd,
+                    action == OGS_GTP_DELETE_INDIRECT_S10_TARGET ?
+                        "target" : "source");
+        else
+            ogs_warn("[%s] S10: Delete Indirect Data Forwarding Tunnel "
+                    "cause[%d]", mme_ue->imsi_bcd, c);
+        if (action == OGS_GTP_DELETE_INDIRECT_S10_SOURCE)
+            mme_s10_source_delete_sessions(mme_ue);     /* step 19c */
+        return;
+    }
+
     sgw_ue = sgw_ue_find_by_id(mme_ue->sgw_ue_id);
     ogs_assert(sgw_ue);
 

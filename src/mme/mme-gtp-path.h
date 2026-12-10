@@ -35,6 +35,7 @@ int mme_gtp_send_modify_bearer_request(
         enb_ue_t *enb_ue, mme_ue_t *mme_ue,
         int uli_presence, int modify_action);
 void mme_gtp_send_s10_echo_requests(void);
+int mme_gtp_send_relocation_cancel_request(mme_ue_t *mme_ue);
 int mme_gtp_send_forward_relocation_complete_notification(
         enb_ue_t *target_ue, mme_ue_t *mme_ue);
 int mme_gtp_send_forward_access_context_notification(

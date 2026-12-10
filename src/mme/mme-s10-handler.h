@@ -94,9 +94,27 @@ void mme_s10_handle_forward_relocation_complete_acknowledge(
         ogs_gtp_xact_t *xact,
         ogs_gtp2_forward_relocation_complete_acknowledge_t *rsp);
 void mme_s10_source_release_sessions(mme_ue_t *mme_ue);
+void mme_s10_source_delete_sessions(mme_ue_t *mme_ue);
+void mme_s10_target_forwarding_done(mme_ue_t *mme_ue);
+
+/* After the relocation: HSS, GUTI, re-anchoring */
+bool mme_s10_reanchor_apn_configured(const char *apn);
+void mme_s10_reanchor_next(mme_ue_t *mme_ue);
+void mme_s10_reanchor_cancel(mme_ue_t *mme_ue, const char *reason);
+void mme_s10_handle_ula(mme_ue_t *mme_ue, ogs_diam_s6a_message_t *s6a_message);
 void mme_s10_target_fail(mme_ue_t *mme_ue, uint8_t cause_value,
         const char *reason);
 void mme_s10_target_cleanup_done(mme_ue_t *mme_ue);
+
+/* Relocation Cancel and the target guard timer */
+void mme_s10_handle_guard_expiry(mme_ue_t *mme_ue);
+void mme_s10_release_on_detach(mme_ue_t *mme_ue);
+void mme_s10_source_abort(mme_ue_t *mme_ue, const char *why);
+void mme_s10_handle_relocation_cancel_request(
+        ogs_gtp_xact_t *xact, uint32_t teid,
+        ogs_gtp2_relocation_cancel_request_t *req);
+void mme_s10_handle_relocation_cancel_response(
+        ogs_gtp_xact_t *xact, ogs_gtp2_relocation_cancel_response_t *rsp);
 
 /* Step 10: eNB Status Transfer over S10 */
 bool mme_s10_handle_enb_status_transfer(enb_ue_t *source_ue,

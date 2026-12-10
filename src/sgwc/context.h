@@ -117,6 +117,13 @@ typedef struct sgwc_bearer_s {
     ogs_lnode_t     lnode;
     ogs_pool_id_t   id;
     ogs_lnode_t     to_modify_node;
+    /*
+     * PFCP transaction whose bearer_to_modify_list currently holds
+     * to_modify_node. A node can be in one list only: linking it into a
+     * second transaction's list while the first is still pending corrupts
+     * both lists (endless loop in ogs_list_count/for_each under load).
+     */
+    ogs_pool_id_t   to_modify_xact_id;
 
     uint8_t         ebi;
 

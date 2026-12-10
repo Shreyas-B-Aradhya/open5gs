@@ -66,6 +66,8 @@ const char *mme_timer_get_name(mme_timer_e id);
 void mme_timer_s1_delayed_send(void *data);
 
 void mme_timer_t3413_expire(void *data);
+void mme_timer_s10_guard_expire(void *data);
+void mme_timer_s10_fwd_expire(void *data);
 void mme_timer_t3422_expire(void *data);
 void mme_timer_t3450_expire(void *data);
 void mme_timer_t3460_expire(void *data);

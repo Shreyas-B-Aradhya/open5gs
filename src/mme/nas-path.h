@@ -29,6 +29,7 @@ extern "C" {
 int nas_eps_send_to_enb(mme_ue_t *mme_ue, ogs_pkbuf_t *pkbuf);
 int nas_eps_send_emm_to_esm(
     mme_ue_t *mme_ue, ogs_nas_esm_message_container_t *esm_message_container);
+int nas_eps_send_guti_reallocation_command(mme_ue_t *mme_ue);
 int nas_eps_send_to_downlink_nas_transport(
         enb_ue_t *enb_ue, ogs_pkbuf_t *pkbuf);
 

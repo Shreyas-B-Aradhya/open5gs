@@ -776,3 +776,51 @@ ogs_pkbuf_t *emm_build_downlink_nas_transport(
 
     return nas_eps_security_encode(mme_ue, &message);
 }
+
+/*
+ * GUTI Reallocation Command (TS 24.301 5.4.1): a GUTI of this MME, e.g.
+ * after an inter-MME S1 handover within the same tracking area, where the
+ * UE performs no TAU and would otherwise keep the source MME's GUTI.
+ */
+ogs_pkbuf_t *emm_build_guti_reallocation_command(mme_ue_t *mme_ue)
+{
+    int served_tai_index;
+    ogs_nas_eps_message_t message;
+    ogs_nas_eps_guti_reallocation_command_t *cmd =
+        &message.emm.guti_reallocation_command;
+    ogs_nas_eps_mobile_identity_t *nas_guti = &cmd->guti;
+
+    ogs_assert(mme_ue);
+    if (!MME_NEXT_GUTI_IS_AVAILABLE(mme_ue)) {
+        ogs_error("[%s] No GUTI allocated", mme_ue->imsi_bcd);
+        return NULL;
+    }
+
+    memset(&message, 0, sizeof(message));
+    message.h.security_header_type =
+        OGS_NAS_SECURITY_HEADER_INTEGRITY_PROTECTED_AND_CIPHERED;
+    message.h.protocol_discriminator = OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM;
+    message.emm.h.protocol_discriminator = OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM;
+    message.emm.h.message_type = OGS_NAS_EPS_GUTI_REALLOCATION_COMMAND;
+
+    nas_guti->length = sizeof(ogs_nas_eps_mobile_identity_guti_t);
+    nas_guti->guti.odd_even = OGS_NAS_MOBILE_IDENTITY_EVEN;
+    nas_guti->guti.type = OGS_NAS_EPS_MOBILE_IDENTITY_GUTI;
+    nas_guti->guti.nas_plmn_id = mme_ue->next.guti.nas_plmn_id;
+    nas_guti->guti.mme_gid = mme_ue->next.guti.mme_gid;
+    nas_guti->guti.mme_code = mme_ue->next.guti.mme_code;
+    nas_guti->guti.m_tmsi = mme_ue->next.guti.m_tmsi;
+
+    /* TAI list of this MME for the UE's tracking area */
+    served_tai_index = mme_find_served_tai(&mme_ue->tai);
+    if (served_tai_index >= 0 &&
+        served_tai_index < OGS_MAX_NUM_OF_SUPPORTED_TA &&
+        ogs_nas_tai_list_build(&cmd->tai_list,
+            &mme_self()->served_tai[served_tai_index].list0,
+            &mme_self()->served_tai[served_tai_index].list1,
+            &mme_self()->served_tai[served_tai_index].list2) == OGS_OK)
+        cmd->presencemask |=
+            OGS_NAS_EPS_GUTI_REALLOCATION_COMMAND_TAI_LIST_PRESENT;
+
+    return nas_eps_security_encode(mme_ue, &message);
+}

@@ -283,6 +283,64 @@ static void bearer_timeout(ogs_pfcp_xact_t *xact, void *data)
     }
 }
 
+static bool bearer_in_list(ogs_list_t *list, sgwc_bearer_t *bearer)
+{
+    sgwc_bearer_t *b = NULL;
+    int guard = 0;
+
+    ogs_list_for_each_entry(list, b, to_modify_node) {
+        if (b == bearer)
+            return true;
+        if (++guard > OGS_MAX_NUM_OF_BEARER * 64)
+            break;
+    }
+    return false;
+}
+
+/*
+ * Link a bearer into a PFCP transaction's bearer_to_modify_list, first
+ * unlinking it from a transaction that still holds it. Several Session
+ * Modifications can be pending for the same session at once (handovers,
+ * Modify Bearer, indirect tunnels, Create Session Response): sharing one
+ * list node between two lists corrupted them and hung the SGW-C.
+ */
+void sgwc_bearer_link_to_modify(sgwc_bearer_t *bearer, ogs_pfcp_xact_t *xact)
+{
+    ogs_pfcp_xact_t *old = NULL;
+
+    ogs_assert(bearer);
+    ogs_assert(xact);
+
+    if (bearer->to_modify_xact_id != OGS_INVALID_POOL_ID) {
+        old = ogs_pfcp_xact_find_by_id(bearer->to_modify_xact_id);
+        if (old == xact && bearer_in_list(&xact->bearer_to_modify_list, bearer))
+            return;     /* already linked here */
+        if (old && bearer_in_list(&old->bearer_to_modify_list, bearer)) {
+            ogs_warn("Bearer[EBI=%d] still in a pending PFCP modification: "
+                    "moved to the new one", bearer->ebi);
+            ogs_list_remove(&old->bearer_to_modify_list,
+                    &bearer->to_modify_node);
+        }
+    }
+    ogs_list_add(&xact->bearer_to_modify_list, &bearer->to_modify_node);
+    bearer->to_modify_xact_id = xact->id;
+}
+
+/* The bearer goes away: unlink it from a pending transaction's list */
+void sgwc_bearer_unlink_to_modify(sgwc_bearer_t *bearer)
+{
+    ogs_pfcp_xact_t *old = NULL;
+
+    ogs_assert(bearer);
+
+    if (bearer->to_modify_xact_id == OGS_INVALID_POOL_ID)
+        return;
+    old = ogs_pfcp_xact_find_by_id(bearer->to_modify_xact_id);
+    if (old && bearer_in_list(&old->bearer_to_modify_list, bearer))
+        ogs_list_remove(&old->bearer_to_modify_list, &bearer->to_modify_node);
+    bearer->to_modify_xact_id = OGS_INVALID_POOL_ID;
+}
+
 int sgwc_pfcp_send_bearer_to_modify_list(
         sgwc_sess_t *sess, ogs_pfcp_xact_t *xact)
 {
@@ -434,7 +492,7 @@ int sgwc_pfcp_send_session_modification_request(
     xact->local_seid = sess->sgwc_sxa_seid;
 
     ogs_list_for_each(&sess->bearer_list, bearer)
-        ogs_list_add(&xact->bearer_to_modify_list, &bearer->to_modify_node);
+        sgwc_bearer_link_to_modify(bearer, xact);
 
     return sgwc_pfcp_send_bearer_to_modify_list(sess, xact);
 }
@@ -474,7 +532,7 @@ int sgwc_pfcp_send_bearer_modification_request(
     }
     xact->local_seid = sess->sgwc_sxa_seid;
 
-    ogs_list_add(&xact->bearer_to_modify_list, &bearer->to_modify_node);
+    sgwc_bearer_link_to_modify(bearer, xact);
 
     memset(&h, 0, sizeof(ogs_pfcp_header_t));
     h.type = OGS_PFCP_SESSION_MODIFICATION_REQUEST_TYPE;

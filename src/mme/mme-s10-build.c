@@ -437,6 +437,7 @@ ogs_pkbuf_t *mme_s10_build_forward_relocation_response_accept(
     mme_bearer_t *bearer = NULL;
     ogs_gtp2_f_teid_t dl_fwd[OGS_BEARER_PER_UE], ul_fwd[OGS_BEARER_PER_UE];
     int dl_len, ul_len;
+    ogs_gtp2_indication_t indication;
 
     ogs_assert(mme_ue);
 
@@ -540,6 +541,17 @@ ogs_pkbuf_t *mme_s10_build_forward_relocation_response_accept(
             i++;
         }
     }
+
+    /*
+     * Indication: SGW Change Indication (TS 29.274 8.12, Table 7.3.2-1),
+     * set to 1 since this MME selected a new SGW (step 4). It tells the
+     * source MME to delete its sessions on the old SGW after the handover.
+     */
+    memset(&indication, 0, sizeof(indication));
+    indication.sgw_change_indication = 1;
+    rsp->indication_flags.presence = 1;
+    rsp->indication_flags.data = &indication;
+    rsp->indication_flags.len = sizeof(indication);
 
     /* S1-AP Cause: echoed back */
     memset(&f_cause, 0, sizeof(f_cause));
@@ -662,6 +674,50 @@ ogs_pkbuf_t *mme_s10_build_forward_relocation_complete_acknowledge(
     ogs_gtp2_message_t gtp_message;
     ogs_gtp2_forward_relocation_complete_acknowledge_t *rsp =
         &gtp_message.forward_relocation_complete_acknowledge;
+    ogs_gtp2_cause_t cause;
+
+    memset(&gtp_message, 0, sizeof(ogs_gtp2_message_t));
+
+    memset(&cause, 0, sizeof(cause));
+    cause.value = cause_value;
+    rsp->cause.presence = 1;
+    rsp->cause.len = sizeof(cause);
+    rsp->cause.data = &cause;
+
+    gtp_message.h.type = type;
+    return ogs_gtp2_build_msg(&gtp_message);
+}
+
+/*
+ * Source MME -> target MME: the source eNB cancelled the handover
+ * (TS 23.401 5.5.2.5, TS 29.274 7.3.16). The UE is identified by IMSI,
+ * since the target's TEID may not be known yet.
+ */
+ogs_pkbuf_t *mme_s10_build_relocation_cancel_request(
+        uint8_t type, mme_ue_t *mme_ue)
+{
+    ogs_gtp2_message_t gtp_message;
+    ogs_gtp2_relocation_cancel_request_t *req =
+        &gtp_message.relocation_cancel_request;
+
+    ogs_assert(mme_ue);
+
+    memset(&gtp_message, 0, sizeof(ogs_gtp2_message_t));
+
+    req->imsi.presence = 1;
+    req->imsi.data = mme_ue->imsi;
+    req->imsi.len = mme_ue->imsi_len;
+
+    gtp_message.h.type = type;
+    return ogs_gtp2_build_msg(&gtp_message);
+}
+
+ogs_pkbuf_t *mme_s10_build_relocation_cancel_response(
+        uint8_t type, uint8_t cause_value)
+{
+    ogs_gtp2_message_t gtp_message;
+    ogs_gtp2_relocation_cancel_response_t *rsp =
+        &gtp_message.relocation_cancel_response;
     ogs_gtp2_cause_t cause;
 
     memset(&gtp_message, 0, sizeof(ogs_gtp2_message_t));

@@ -92,6 +92,12 @@ typedef struct mme_context_s {
 
     ogs_list_t      sgsn_list;       /* SGW GTPv1C Client List */
     ogs_list_t      s10_list;        /* S10 peer MME GTPv2C List; empty => S10 disabled */
+    /*
+     * APNs (comma separated) whose PDN connection is re-established on
+     * this MME's own PGW after an S10 relocation, e.g. "ims": the UE gets
+     * a new address there and registers to the local IMS. Empty: none.
+     */
+    char            s10_reanchor_apn[256];
 
     ogs_list_t      pgw_list;       /* PGW GTPC Client List */
     ogs_sockaddr_t  *pgw_addr;      /* First IPv4 Address Selected */
@@ -837,9 +843,23 @@ struct mme_ue_s {
 #define MME_S10_TGT_PREPARED    4   /* step 7: answered, waiting for UE */
 #define MME_S10_TGT_NOTIFIED    5   /* step 11: Handover Notify received */
 #define MME_S10_TGT_CLEANUP     6   /* failed: sessions being removed */
+#define MME_S10_SRC_REQUESTED   9   /* step 3: Forward Relocation Request out */
 #define MME_S10_SRC_FORWARDING  10  /* step 8: indirect tunnels on source SGW */
 #define MME_S10_SRC_PREPARED    11  /* step 9: Handover Command sent */
 #define MME_S10_SRC_COMPLETING  12  /* step 14: releasing the source side */
+#define MME_S10_GUARD_DURATION  ogs_time_from_sec(10)
+#define MME_S10_FWD_DURATION    ogs_time_from_sec(2)
+/*
+ * Target cleanup (state 6): longest wait for the SGW to confirm the
+ * session deletion, then for the target eNB to confirm the UE Context
+ * Release. Source completion (state 12): longest wait for the source eNB
+ * to confirm the UE Context Release. On expiry the context is released
+ * anyway, so a lost or missing answer can no longer leave the UE
+ * "in relocation".
+ */
+#define MME_S10_CLEANUP_DURATION ogs_time_from_sec(3)
+#define MME_S10_TIMER_GUARD     1
+#define MME_S10_TIMER_FWD       2
 #define MME_S10_IS_SOURCE(__mME) \
     ((__mME) && (__mME)->s10.state >= MME_S10_SRC_FORWARDING && \
      (__mME)->s10.state <= MME_S10_SRC_COMPLETING)
@@ -851,9 +871,27 @@ struct mme_ue_s {
         ogs_pool_id_t   xact_id;        /* target: pending FRR transaction */
         uint32_t        peer_teid;      /* peer MME S10 control TEID */
         ogs_gtp_node_t  *gnode;         /* peer MME S10 node (static) */
+        /*
+         * Target: guard timer from the Forward Relocation Request until
+         * Handover Notify. If it expires (the source eNB gave up, the target
+         * eNB did not answer, the UE never arrived, a Relocation Cancel got
+         * lost), the prepared resources are released.
+         */
+        ogs_timer_t     *guard;
+        /*
+         * Target: the indirect forwarding tunnels on this SGW are deleted
+         * when this timer expires after the handover completed (TS 23.401
+         * step 21), so the last forwarded packets and End Markers arrive.
+         */
+        ogs_timer_t     *fwd;
         ogs_ip_t        peer_ip;        /* peer MME S10 control address */
         uint32_t        target_enb_id;
         bool            direct_forwarding;  /* target: DFI in the FRR */
+        bool            ulr_pending;    /* target: Update Location sent */
+        bool            sgw_unchanged;  /* source: peer kept our SGW (SGWCI=0) */
+        bool            guti_realloc;   /* target: GUTI Reallocation sent */
+        bool            release_sent;   /* target cleanup: UE Context Release
+                                           Command sent to the target eNB */
         ogs_gtp2_f_cause_t s1ap_cause;  /* target: from the FRR */
         OCTET_STRING_t  container;      /* target: Source to Target */
     } s10;
@@ -963,6 +1001,11 @@ typedef struct mme_sess_s {
         uint32_t    pgw_s5c_teid;
         ogs_ip_t    pgw_s5c_ip;
     } src;
+
+    /* S10: to be re-established on the local PGW (s10_reanchor_apn) */
+    bool            s10_reanchor_pending;
+    /* ESM cause for a network-initiated deactivation, 0: regular */
+    uint8_t         deactivate_esm_cause;
 
     /* PDN Connectivity Request */
     ogs_nas_request_type_t ue_request_type;

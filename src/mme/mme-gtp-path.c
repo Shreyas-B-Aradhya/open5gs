@@ -134,6 +134,7 @@ static void timeout(ogs_gtp_xact_t *xact, void *data)
     case OGS_GTP2_FORWARD_RELOCATION_REQUEST_TYPE:
     case OGS_GTP2_FORWARD_ACCESS_CONTEXT_NOTIFICATION_TYPE:
     case OGS_GTP2_FORWARD_RELOCATION_COMPLETE_NOTIFICATION_TYPE:
+    case OGS_GTP2_RELOCATION_CANCEL_REQUEST_TYPE:
     case OGS_GTP2_RELEASE_ACCESS_BEARERS_REQUEST_TYPE:
     case OGS_GTP2_CREATE_INDIRECT_DATA_FORWARDING_TUNNEL_REQUEST_TYPE:
     case OGS_GTP2_DELETE_INDIRECT_DATA_FORWARDING_TUNNEL_REQUEST_TYPE:
@@ -195,6 +196,25 @@ static void timeout(ogs_gtp_xact_t *xact, void *data)
      * release the sessions towards the PGW, which still serves the UE
      * through the source side.
      */
+    if (type == OGS_GTP2_DELETE_INDIRECT_DATA_FORWARDING_TUNNEL_REQUEST_TYPE &&
+        (xact->delete_indirect_action == OGS_GTP_DELETE_INDIRECT_S10_TARGET ||
+         xact->delete_indirect_action == OGS_GTP_DELETE_INDIRECT_S10_SOURCE ||
+         xact->delete_indirect_action == OGS_GTP_DELETE_INDIRECT_S10_CANCEL)) {
+        ogs_error("GTP Timeout : IMSI[%s] Delete Indirect Data Forwarding "
+                "Tunnel (S10)", mme_ue->imsi_bcd);
+        /* the source goes on with its session deletion anyway */
+        if (xact->delete_indirect_action == OGS_GTP_DELETE_INDIRECT_S10_SOURCE)
+            mme_s10_source_delete_sessions(mme_ue);
+        return;
+    }
+
+    if (type == OGS_GTP2_RELOCATION_CANCEL_REQUEST_TYPE) {
+        /* The target releases on its own by its guard timer */
+        ogs_error("GTP Timeout : IMSI[%s] Relocation Cancel Request not "
+                "acknowledged", mme_ue->imsi_bcd);
+        return;
+    }
+
     if (type == OGS_GTP2_FORWARD_RELOCATION_COMPLETE_NOTIFICATION_TYPE) {
         /* The UE is served here anyway; the source cleans up on its own */
         ogs_error("GTP Timeout : IMSI[%s] Forward Relocation Complete "
@@ -272,6 +292,8 @@ static void timeout(ogs_gtp_xact_t *xact, void *data)
          * only fail the handover preparation towards the source eNB.
          * Do not release the UE context.
          */
+        if (mme_ue->s10.state == MME_S10_SRC_REQUESTED)
+            mme_ue->s10.state = MME_S10_NONE;
         if (enb_ue) {
             r = s1ap_send_handover_preparation_failure(enb_ue,
                     S1AP_Cause_PR_radioNetwork,
@@ -478,6 +500,45 @@ int mme_gtp_send_forward_relocation_request(
     }
     xact->local_teid = mme_ue->mme_s11_teid;
     xact->enb_ue_id = source_ue->id;
+
+    rv = ogs_gtp_xact_commit(xact);
+    ogs_expect(rv == OGS_OK);
+
+    return rv;
+}
+
+/* Source MME: Relocation Cancel Request to the target MME */
+int mme_gtp_send_relocation_cancel_request(mme_ue_t *mme_ue)
+{
+    int rv;
+    ogs_gtp2_header_t h;
+    ogs_pkbuf_t *pkbuf = NULL;
+    ogs_gtp_xact_t *xact = NULL;
+
+    ogs_assert(mme_ue);
+
+    if (!mme_ue->s10.gnode) {
+        ogs_error("[%s] No S10 peer for this UE", mme_ue->imsi_bcd);
+        return OGS_ERROR;
+    }
+
+    memset(&h, 0, sizeof(ogs_gtp2_header_t));
+    h.type = OGS_GTP2_RELOCATION_CANCEL_REQUEST_TYPE;
+    h.teid = mme_ue->s10.peer_teid;     /* 0 before the response: by IMSI */
+
+    pkbuf = mme_s10_build_relocation_cancel_request(h.type, mme_ue);
+    if (!pkbuf) {
+        ogs_error("mme_s10_build_relocation_cancel_request() failed");
+        return OGS_ERROR;
+    }
+
+    xact = ogs_gtp_xact_local_create(mme_ue->s10.gnode, &h, pkbuf, timeout,
+            OGS_UINT_TO_POINTER(mme_ue->id));
+    if (!xact) {
+        ogs_error("ogs_gtp_xact_local_create() failed");
+        return OGS_ERROR;
+    }
+    xact->local_teid = mme_ue->mme_s11_teid;
 
     rv = ogs_gtp_xact_commit(xact);
     ogs_expect(rv == OGS_OK);
@@ -1057,7 +1118,7 @@ int mme_gtp_send_delete_indirect_data_forwarding_tunnel_request(
     ogs_gtp_xact_t *xact = NULL;
     sgw_ue_t *sgw_ue = NULL;
 
-    ogs_assert(enb_ue);
+    /* enb_ue may be NULL: S10 deletions after the S1 context is gone */
     ogs_assert(action);
     ogs_assert(mme_ue);
     sgw_ue = sgw_ue_find_by_id(mme_ue->sgw_ue_id);
@@ -1083,7 +1144,8 @@ int mme_gtp_send_delete_indirect_data_forwarding_tunnel_request(
     }
     xact->delete_indirect_action = action;
     xact->local_teid = mme_ue->gn.mme_gn_teid;
-    xact->enb_ue_id = enb_ue->id;
+    if (enb_ue)
+        xact->enb_ue_id = enb_ue->id;
 
     rv = ogs_gtp_xact_commit(xact);
     ogs_expect(rv == OGS_OK);

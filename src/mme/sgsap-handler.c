@@ -524,10 +524,32 @@ void sgsap_handle_detach_ack(mme_vlr_t *vlr, ogs_pkbuf_t *pkbuf)
     ogs_debug("    IMSI[%s]", mme_ue->imsi_bcd);
 
     enb_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
-    if (enb_ue)
+    if (enb_ue) {
         mme_send_delete_session_or_detach(enb_ue, mme_ue);
-    else
+    } else if (mme_ue->detach_type == MME_DETACH_TYPE_MME_IMPLICIT ||
+               mme_ue->detach_type == MME_DETACH_TYPE_HSS_EXPLICIT) {
+        /*
+         * Network-initiated detach of an idle UE (no S1 context): the VLR
+         * has confirmed, now delete the sessions and remove the UE context
+         * locally, as the non-SGs implicit detach path does. Without this
+         * the context of a UE registered for SGs (combined attach) stayed
+         * forever after an implicit detach, with its sessions, and e.g.
+         * blocked every S10 Forward Relocation Request for that IMSI.
+         */
+        ogs_info("[%s] SGsAP detach acknowledged: detaching idle UE "
+                "(no S1 context)", mme_ue->imsi_bcd);
+        mme_ue->ue_context_will_remove = false;
+        mme_send_delete_session_or_detach(NULL, mme_ue);
+        /*
+         * No session left to delete: nothing will come back from the SGW,
+         * so remove the context here (outside the EMM FSM, so it is safe).
+         * With sessions, the last Delete Session Response removes it.
+         */
+        if (mme_ue->ue_context_will_remove && mme_sess_count(mme_ue) == 0)
+            MME_UE_REMOVE_WITH_PAGING_FAIL(mme_ue);
+    } else {
         ogs_error("ENB-S1 Context has already been removed");
+    }
 }
 
 void sgsap_handle_paging_request(mme_vlr_t *vlr, ogs_pkbuf_t *pkbuf)

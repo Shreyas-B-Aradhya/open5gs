@@ -24,11 +24,15 @@
 #include "mme-path.h"
 #include "mme-fd-path.h"
 #include "mme-sm.h"
+#include "mme-s10-handler.h"
 
 void mme_send_delete_session_or_detach(enb_ue_t *enb_ue, mme_ue_t *mme_ue)
 {
     int r, xact_count;
     ogs_assert(mme_ue);
+
+    /* a detach ends any unfinished S10 relocation of this UE */
+    mme_s10_release_on_detach(mme_ue);
 
     xact_count = mme_ue_xact_count(mme_ue, OGS_GTP_LOCAL_ORIGINATOR);
 

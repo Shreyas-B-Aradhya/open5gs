@@ -142,6 +142,35 @@ static void emm_timer_event_send(mme_timer_e timer_id, void *data)
     }
 }
 
+/* S10 timers: handled in mme-sm.c (MME_EVENT_S10_TIMER) */
+static void s10_timer_event_send(int timer_id, void *data)
+{
+    int rv;
+    mme_event_t *e = NULL;
+
+    ogs_assert(data);
+
+    e = mme_event_new(MME_EVENT_S10_TIMER);
+    e->timer_id = timer_id;
+    e->mme_ue_id = OGS_POINTER_TO_UINT(data);
+
+    rv = ogs_queue_push(ogs_app()->queue, e);
+    if (rv != OGS_OK) {
+        ogs_error("ogs_queue_push() failed:%d", (int)rv);
+        mme_event_free(e);
+    }
+}
+
+void mme_timer_s10_guard_expire(void *data)
+{
+    s10_timer_event_send(MME_S10_TIMER_GUARD, data);
+}
+
+void mme_timer_s10_fwd_expire(void *data)
+{
+    s10_timer_event_send(MME_S10_TIMER_FWD, data);
+}
+
 void mme_timer_t3413_expire(void *data)
 {
     emm_timer_event_send(MME_TIMER_T3413, data);

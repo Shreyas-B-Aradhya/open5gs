@@ -24,6 +24,8 @@
 #include "mme-timer.h"
 #include "mme-sm.h"
 #include "s1ap-build.h"
+#include "mme-fd-path.h"
+#include "nas-path.h"
 
 static const char *ip_to_str(const ogs_ip_t *ip, char *buf, int len)
 {
@@ -137,6 +139,29 @@ void mme_s10_log_pdn_connections(ogs_gtp2_forward_relocation_request_t *req)
 
 #define S10_EBI_MIN 5
 #define S10_EBI_MAX 15
+
+/*
+ * true if a stale context on this MME holds a PGW session that the
+ * relocation brings along (same PGW S5/S8-C F-TEID): that session is in use
+ * and must not be deleted.
+ */
+static bool s10_stale_uses_relocated_pgw_session(
+        mme_ue_t *old_mme_ue, mme_s10_reloc_pdn_t *pdn, int n)
+{
+    mme_sess_t *sess = NULL;
+    int i;
+
+    ogs_list_for_each(&old_mme_ue->sess_list, sess) {
+        for (i = 0; i < n; i++) {
+            if (!pdn[i].have_pgw_s5c)
+                continue;
+            if (sess->pgw_s5c_teid == pdn[i].pgw_s5c_teid &&
+                sess->pgw_s5c_ip.addr == pdn[i].pgw_s5c_ip.addr)
+                return true;
+        }
+    }
+    return false;
+}
 
 int mme_s10_parse_relocation_pdns(
         ogs_gtp2_forward_relocation_request_t *req,
@@ -688,6 +713,37 @@ static bool send_next_create_session(enb_ue_t *target_ue, mme_ue_t *mme_ue)
     return false;
 }
 
+/*
+ * Fill mme_ue->nas_mobile_identity_imsi (TS 24.301 9.9.2.3 / 24.008
+ * 10.5.1.4 format) from the IMSI digits received on S10.
+ */
+static void s10_set_nas_mobile_identity_imsi(
+        mme_ue_t *mme_ue, const char *imsi_bcd)
+{
+    uint8_t *b = (uint8_t *)&mme_ue->nas_mobile_identity_imsi;
+    int len, i;
+    uint8_t d[16];
+
+    ogs_assert(mme_ue);
+    ogs_assert(imsi_bcd);
+
+    len = strlen(imsi_bcd);
+    if (len < 6 || len > 15) {
+        ogs_error("[%s] IMSI length %d: NAS identity not set", imsi_bcd, len);
+        return;
+    }
+    for (i = 0; i < 16; i++)
+        d[i] = (i < len) ? (uint8_t)(imsi_bcd[i] - '0') : 0x0f;
+
+    memset(b, 0, sizeof(mme_ue->nas_mobile_identity_imsi));
+    b[0] = (uint8_t)((d[0] << 4) |
+            ((len % 2) ? (OGS_NAS_MOBILE_IDENTITY_ODD << 3) :
+                         (OGS_NAS_MOBILE_IDENTITY_EVEN << 3)) |
+            OGS_NAS_MOBILE_IDENTITY_IMSI);
+    for (i = 1; i < 8; i++)
+        b[i] = (uint8_t)((d[2*i] << 4) | d[2*i - 1]);
+}
+
 void mme_s10_handle_forward_relocation_request(
         ogs_gtp_xact_t *xact, ogs_gtp2_forward_relocation_request_t *req)
 {
@@ -812,8 +868,8 @@ void mme_s10_handle_forward_relocation_request(
 
     /*
      * A context for the IMSI on this MME is stale: the UE is attached
-     * at the source MME. Detach it and refuse this attempt; the source
-     * eNB retries the handover and the next attempt finds a clean MME.
+     * at the source MME. Remove it and go on with the relocation (see
+     * below); only a relocation still in progress for it is refused.
      */
     old_mme_ue = mme_ue_find_by_imsi_bcd(imsi_bcd);
     if (old_mme_ue) {
@@ -848,33 +904,50 @@ void mme_s10_handle_forward_relocation_request(
                 "released";
             goto reject;
         }
-        if (OGS_FSM_CHECK(&old_mme_ue->sm, emm_state_registered) &&
-            mme_sess_count(old_mme_ue) > 0) {
-            ogs_warn("[%s] Stale context on this MME: implicit detach",
-                    imsi_bcd);
-            mme_timer_implicit_detach_expire(
-                    OGS_UINT_TO_POINTER(old_mme_ue->id));
-        } else if (mme_sess_count(old_mme_ue) == 0) {
+        {
             /*
-             * Already detached (no session left), but the context is still
-             * held, typically by an S1 context the UE left behind (e.g. the
-             * source side of an earlier relocation). Remove it now rather
-             * than waiting for an implicit S1 release.
+             * The peer MME hands this UE over from one of its eNBs, so the
+             * UE is not on this MME any more, whatever this context says.
+             * Typical cause: the UE lost its connection here without a
+             * handover (no UE Context Release from the eNB) and attached
+             * on the peer. Remove the context at once and accept the
+             * relocation. Earlier versions detached it and waited for the
+             * old eNB to confirm the UE Context Release; the eNBs never
+             * confirm it for a UE they lost, so every retry of the eNB was
+             * refused with cause 81 until the UE dropped.
              */
             enb_ue_t *old_enb_ue = enb_ue_find_by_id(old_mme_ue->enb_ue_id);
+            sgw_ue_t *old_sgw_ue = sgw_ue_find_by_id(old_mme_ue->sgw_ue_id);
+            int nsess = mme_sess_count(old_mme_ue);
+            bool live = s10_stale_uses_relocated_pgw_session(
+                    old_mme_ue, pdn, n);
 
-            ogs_warn("[%s] Stale context without sessions: removed", imsi_bcd);
+            ogs_warn("[%s] Stale %s context on this MME (UE now at the "
+                    "peer): removed at once, %d session(s) %s", imsi_bcd,
+                    old_enb_ue ? "connected" : "idle", nsess,
+                    nsess == 0 ? "" :
+                    live ? "kept (same PGW session as the relocation)" :
+                    "deleted");
+
             if (old_enb_ue) {
+                /* release on the old eNB without waiting for its answer */
+                enb_ue_deassociate_mme_ue(old_enb_ue, old_mme_ue);
+                old_enb_ue->mme_ue_id = OGS_INVALID_POOL_ID;
                 r = s1ap_send_ue_context_release_command(old_enb_ue,
                         S1AP_Cause_PR_nas, S1AP_CauseNas_normal_release,
-                        S1AP_UE_CTX_REL_UE_CONTEXT_REMOVE, 0);
+                        S1AP_UE_CTX_REL_S1_CONTEXT_REMOVE, 0);
                 ogs_expect(r == OGS_OK);
-            } else {
-                mme_ue_remove(old_mme_ue);
             }
+            if (nsess > 0 && !live && old_sgw_ue)
+                mme_gtp_send_delete_all_sessions(NULL, old_mme_ue,
+                        OGS_GTP_DELETE_NO_ACTION);
+            mme_ue_remove(old_mme_ue);
+            old_mme_ue = NULL;
         }
-        reason = "a stale context for this IMSI exists (being detached)";
-        goto reject;
+        if (old_mme_ue) {
+            reason = "a stale context for this IMSI exists (being detached)";
+            goto reject;
+        }
     }
 
     /* The UE gets an S1 context on the target eNB, as in an S1 handover */
@@ -893,6 +966,12 @@ void mme_s10_handle_forward_relocation_request(
     }
     enb_ue_associate_mme_ue(target_ue, mme_ue);
     mme_ue_set_imsi(mme_ue, imsi_bcd);
+    /*
+     * The NAS-format IMSI is otherwise only learnt from an Attach or
+     * Identity Response; SGsAP (Location Update for a TAU or attach after
+     * the handover) and other users read it from here.
+     */
+    s10_set_nas_mobile_identity_imsi(mme_ue, imsi_bcd);
 
     apply_mm_context(mme_ue, &mm_ctx);
 
@@ -911,6 +990,8 @@ void mme_s10_handle_forward_relocation_request(
     }
 
     mme_ue->s10.state = MME_S10_TGT_CREATING;
+    /* until Handover Notify; see mme_s10_handle_guard_expiry() */
+    ogs_timer_start(mme_ue->s10.guard, MME_S10_GUARD_DURATION);
     mme_ue->s10.gnode = xact->gnode;
     mme_ue->s10.xact_id = xact->id;
     mme_ue->s10.peer_teid = teid;
@@ -1334,6 +1415,7 @@ bool mme_s10_handle_handover_notify(enb_ue_t *target_ue,
             mme_ue->e_cgi.cell_id);
 
     mme_ue->s10.state = MME_S10_TGT_NOTIFIED;
+    ogs_timer_stop(mme_ue->s10.guard);
 
     /* Step 14: the source MME releases its side */
     r = mme_gtp_send_forward_relocation_complete_notification(
@@ -1396,14 +1478,52 @@ void mme_s10_target_handover_complete(enb_ue_t *target_ue, mme_ue_t *mme_ue)
     ogs_info("[%s] S10 relocation complete: S5 path switched to the target "
             "SGW, UE registered on this MME", mme_ue->imsi_bcd);
 
-    /* Data forwarding is over: remove the indirect tunnels on the SGW */
-    if (target_ue && mme_ue_have_indirect_tunnel(mme_ue) == true) {
-        r = mme_gtp_send_delete_indirect_data_forwarding_tunnel_request(
-                target_ue, mme_ue, OGS_GTP_DELETE_INDIRECT_HANDOVER_COMPLETE);
-        ogs_expect(r == OGS_OK);
-    } else {
-        mme_ue_clear_indirect_tunnel(mme_ue);
+    /*
+     * This MME serves the UE now, with no TAU to follow (same TAI):
+     *  - Update Location: the HSS records this MME as the serving MME and
+     *    returns the subscription (TS 29.272 5.2.1.1)
+     *  - GUTI Reallocation: the UE gets a GUTI of this MME, so that its
+     *    next Service Request / TAU from idle is recognised here
+     *  - re-anchoring of the configured APNs (s10_reanchor_apn) on this
+     *    MME's own PGW, e.g. IMS, to end the dependency on the source core
+     */
+    if (target_ue) {
+        mme_ue->s10.ulr_pending = true;
+        ogs_info("[%s] S10: Update Location to the HSS", mme_ue->imsi_bcd);
+        mme_s6a_send_ulr(target_ue, mme_ue, 0);
+
+        mme_ue_new_guti(mme_ue);
+        if (MME_NEXT_GUTI_IS_AVAILABLE(mme_ue)) {
+            ogs_info("[%s] S10: GUTI Reallocation Command "
+                    "GUTI[G:%d,C:%d,M_TMSI:0x%x]", mme_ue->imsi_bcd,
+                    mme_ue->next.guti.mme_gid, mme_ue->next.guti.mme_code,
+                    mme_ue->next.guti.m_tmsi);
+            r = nas_eps_send_guti_reallocation_command(mme_ue);
+            ogs_expect(r == OGS_OK);
+        }
     }
+
+    /*
+     * Re-anchoring is marked here but only started once the HSS has
+     * accepted the Update Location (mme_s10_handle_ula()): a PDN released
+     * at the source PGW must be re-creatable on this core, which needs the
+     * subscriber in this HSS/PCRF. Otherwise the UE would lose the PDN.
+     */
+    ogs_list_for_each(&mme_ue->sess_list, sess) {
+        if (sess->session && sess->session->name &&
+            mme_s10_reanchor_apn_configured(sess->session->name))
+            sess->s10_reanchor_pending = true;
+    }
+    if (!target_ue)
+        mme_s10_reanchor_cancel(mme_ue, "no S1 context for Update Location");
+
+    /*
+     * Forwarded downlink data and the End Markers may still be on their
+     * way through the indirect tunnels: delete them when the forwarding
+     * timer expires (TS 23.401 step 21), see mme_s10_target_forwarding_done.
+     */
+    if (mme_ue_have_indirect_tunnel(mme_ue) == true)
+        ogs_timer_start(mme_ue->s10.fwd, MME_S10_FWD_DURATION);
 }
 
 /*
@@ -1440,6 +1560,9 @@ void mme_s10_target_fail(mme_ue_t *mme_ue, uint8_t cause_value,
     }
 
     mme_ue->s10.state = MME_S10_TGT_CLEANUP;
+    mme_ue->s10.release_sent = false;
+    /* the cleanup must not hang: see mme_s10_handle_guard_expiry() */
+    ogs_timer_start(mme_ue->s10.guard, MME_S10_CLEANUP_DURATION);
 
     sgw_ue = sgw_ue_find_by_id(mme_ue->sgw_ue_id);
     target_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
@@ -1469,10 +1592,50 @@ void mme_s10_target_cleanup_done(mme_ue_t *mme_ue)
 
     ogs_assert(mme_ue);
 
+    /*
+     * Only a context that is still being cleaned up (target) or released
+     * (source) may be removed here. The UE may have come back in the
+     * meantime (attach/TAU/Service Request reuses this context and resets
+     * the state, see enb_ue_associate_mme_ue()): a late Delete Session
+     * Response must not remove the UE that is now registered again.
+     */
+    if (mme_ue->s10.state != MME_S10_TGT_CLEANUP &&
+        mme_ue->s10.state != MME_S10_SRC_COMPLETING) {
+        ogs_warn("[%s] S10 cleanup finished after the UE came back "
+                "(state[%d]): context kept", mme_ue->imsi_bcd,
+                mme_ue->s10.state);
+        return;
+    }
+
+    ogs_timer_stop(mme_ue->s10.guard);
+    target_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
+
+    /*
+     * Target side: if the target eNB already holds the UE (it answered the
+     * Handover Request), release it there; the UE context goes when the
+     * eNB confirms (S1AP_UE_CTX_REL_UE_CONTEXT_REMOVE).
+     */
+    if (mme_ue->s10.state == MME_S10_TGT_CLEANUP && target_ue &&
+        target_ue->enb_ue_s1ap_id != INVALID_UE_S1AP_ID) {
+        int r;
+        ogs_info("[%s] S10 relocation: releasing the prepared context on "
+                "the target eNB", mme_ue->imsi_bcd);
+        r = s1ap_send_ue_context_release_command(target_ue,
+                S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_handover_cancelled,
+                S1AP_UE_CTX_REL_UE_CONTEXT_REMOVE, 0);
+        if (r == OGS_OK) {
+            /* removed on UE Context Release Complete, or on the timer */
+            mme_ue->s10.release_sent = true;
+            ogs_timer_start(mme_ue->s10.guard, MME_S10_CLEANUP_DURATION);
+            return;
+        }
+        ogs_error("[%s] UE Context Release Command failed: removing "
+                "locally", mme_ue->imsi_bcd);
+    }
+
     ogs_info("[%s] S10 relocation: context removed",
             mme_ue->imsi_bcd);
-
-    target_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
     mme_ue_remove(mme_ue);
     if (target_ue)
         enb_ue_remove(target_ue);
@@ -1657,6 +1820,31 @@ void mme_s10_handle_forward_relocation_response(
         ogs_warn("MME-UE Context has already been removed");
         return;
     }
+
+    /*
+     * The handover was cancelled (Handover Cancel, UE back, timeout) while
+     * this response was on its way: if the target prepared anyway, tell it
+     * to release (Relocation Cancel), and do nothing else here.
+     */
+    if (mme_ue->s10.state != MME_S10_SRC_REQUESTED) {
+        ogs_warn("[%s] Forward Relocation Response after the handover was "
+                "cancelled (state[%d])", mme_ue->imsi_bcd, mme_ue->s10.state);
+        if (cause_value == OGS_GTP2_CAUSE_REQUEST_ACCEPTED ||
+            cause_value == OGS_GTP2_CAUSE_REQUEST_ACCEPTED_PARTIALLY) {
+            if (rsp->sender_s_f_teid_for_control_plane.presence &&
+                rsp->sender_s_f_teid_for_control_plane.data) {
+                ogs_gtp2_f_teid_t *f =
+                    rsp->sender_s_f_teid_for_control_plane.data;
+                mme_ue->s10.peer_teid = be32toh(f->teid);
+            }
+            mme_ue->s10.gnode = xact->gnode;
+            r = mme_gtp_send_relocation_cancel_request(mme_ue);
+            ogs_expect(r == OGS_OK);
+        }
+        return;
+    }
+    mme_ue->s10.state = MME_S10_NONE;
+
     if (!enb_ue) {
         ogs_warn("No S1 Context");
         return;
@@ -1753,6 +1941,22 @@ void mme_s10_handle_forward_relocation_response(
                     bearer->s10_fwd.ul_teid);
         }
     }
+
+    /*
+     * SGW Change Indication (TS 29.274 8.12). Absent or 1: the target MME
+     * selected a new SGW. 0: it keeps this MME's SGW, whose sessions then
+     * belong to the target MME and must not be deleted from here.
+     */
+    mme_ue->s10.sgw_unchanged = false;
+    if (rsp->indication_flags.presence && rsp->indication_flags.data &&
+        rsp->indication_flags.len >= 1) {
+        ogs_gtp2_indication_t *indication = rsp->indication_flags.data;
+        mme_ue->s10.sgw_unchanged = !indication->sgw_change_indication;
+    }
+    ogs_info("[%s] S10: SGW Change Indication[%d] (%s)", mme_ue->imsi_bcd,
+            !mme_ue->s10.sgw_unchanged,
+            mme_ue->s10.sgw_unchanged ? "target keeps this MME's SGW" :
+            "target selected a new SGW");
 
     /* s1ap_build_handover_command() takes the container from here */
     OGS_ASN_CLEAR_DATA(&mme_ue->container);
@@ -2030,6 +2234,10 @@ void mme_s10_handle_forward_relocation_complete_notification(
                 S1AP_UE_CTX_REL_S1_REMOVE_AND_UNLINK,
                 ogs_local_conf()->time.handover.duration);
         ogs_expect(r == OGS_OK);
+        /* the source eNB may never confirm: see the guard expiry */
+        ogs_timer_start(mme_ue->s10.guard,
+                ogs_local_conf()->time.handover.duration +
+                MME_S10_CLEANUP_DURATION);
     } else {
         mme_s10_source_release_sessions(mme_ue);
     }
@@ -2043,6 +2251,58 @@ void mme_s10_handle_forward_relocation_complete_notification(
  */
 void mme_s10_source_release_sessions(mme_ue_t *mme_ue)
 {
+    sgw_ue_t *sgw_ue = NULL;
+
+    ogs_assert(mme_ue);
+
+    if (mme_ue->s10.state != MME_S10_SRC_COMPLETING)
+        return;
+
+    /* the SGW answers must not be awaited forever either */
+    ogs_timer_start(mme_ue->s10.guard, MME_S10_CLEANUP_DURATION);
+
+    if (mme_ue->s10.sgw_unchanged) {
+        /*
+         * SGW Change Indication = 0: the target MME took over the sessions
+         * on this SGW. Nothing is deleted there; only this MME's copy of
+         * the context goes. (Forwarding tunnels, if any, go with the
+         * sessions when the target MME deletes them.)
+         */
+        ogs_info("[%s] S10: SGW kept by the target MME, sessions handed "
+                "over, local context removed", mme_ue->imsi_bcd);
+        mme_ue_clear_indirect_tunnel(mme_ue);
+        mme_s10_target_cleanup_done(mme_ue);
+        return;
+    }
+
+    /*
+     * Step 20a/b: delete the indirect forwarding tunnels on the source SGW
+     * first; the sessions (step 19c) follow when the SGW answered (or the
+     * request timed out). Done in this order because an SGW deletes a
+     * session's forwarding tunnels together with the session.
+     */
+    sgw_ue = sgw_ue_find_by_id(mme_ue->sgw_ue_id);
+    if (mme_ue_have_indirect_tunnel(mme_ue) == true &&
+        sgw_ue && sgw_ue->sgw_s11_teid) {
+        ogs_info("[%s] S10: Delete Indirect Data Forwarding Tunnel to the "
+                "source SGW", mme_ue->imsi_bcd);
+        mme_ue_clear_indirect_tunnel(mme_ue);
+        if (mme_gtp_send_delete_indirect_data_forwarding_tunnel_request(
+                    NULL, mme_ue, OGS_GTP_DELETE_INDIRECT_S10_SOURCE) ==
+                OGS_OK)
+            return;     /* continued in mme_s10_source_delete_sessions() */
+    }
+    mme_ue_clear_indirect_tunnel(mme_ue);
+    mme_s10_source_delete_sessions(mme_ue);
+}
+
+/*
+ * Source MME, step 19c: delete the sessions on the source SGW only (Scope
+ * Indication: the PGW serves the UE through the target SGW now). The
+ * context goes when the last session is deleted.
+ */
+void mme_s10_source_delete_sessions(mme_ue_t *mme_ue)
+{
     int n = 0;
     sgw_ue_t *sgw_ue = NULL;
     mme_sess_t *sess = NULL;
@@ -2054,9 +2314,6 @@ void mme_s10_source_release_sessions(mme_ue_t *mme_ue)
 
     ogs_info("[%s] S10: removing the source sessions (local to the source "
             "SGW)", mme_ue->imsi_bcd);
-
-    /* Indirect tunnels go with the sessions */
-    mme_ue_clear_indirect_tunnel(mme_ue);
 
     sgw_ue = sgw_ue_find_by_id(mme_ue->sgw_ue_id);
     GTP_COUNTER_CLEAR(mme_ue, GTP_COUNTER_DELETE_SESSION_BY_S10_HANDOVER);
@@ -2101,4 +2358,468 @@ void mme_s10_handle_forward_relocation_complete_acknowledge(
     else
         ogs_error("[%s] S10 Forward Relocation Complete Acknowledge: "
                 "cause[%d]", mme_ue ? mme_ue->imsi_bcd : "?", cause_value);
+}
+
+/* Is the APN in mme.s10_reanchor_apn (comma separated, case-insensitive)? */
+bool mme_s10_reanchor_apn_configured(const char *apn)
+{
+    char list[sizeof(mme_self()->s10_reanchor_apn)];
+    char *tok = NULL, *save = NULL;
+
+    if (!apn || !mme_self()->s10_reanchor_apn[0])
+        return false;
+
+    ogs_cpystrn(list, mme_self()->s10_reanchor_apn, sizeof(list));
+    for (tok = strtok_r(list, ", ", &save); tok;
+            tok = strtok_r(NULL, ", ", &save)) {
+        if (!strcasecmp(tok, apn))
+            return true;
+    }
+    return false;
+}
+
+/*
+ * Re-anchor the next pending PDN connection on this MME's PGW: release it
+ * at the source PGW (Delete Session) and ask the UE to re-establish it
+ * (Deactivate EPS Bearer Context Request, ESM cause #39 "reactivation
+ * requested", TS 24.301 6.4.4.2). The UE's PDN Connectivity Request then
+ * goes to the PGW configured on this MME: a new address, and for IMS a new
+ * registration through the local P-CSCF. One PDN at a time; a PDN with a
+ * dedicated bearer (a call in progress) waits until the call has ended.
+ */
+void mme_s10_reanchor_next(mme_ue_t *mme_ue)
+{
+    int r;
+    enb_ue_t *enb_ue = NULL;
+    sgw_ue_t *sgw_ue = NULL;
+    mme_sess_t *sess = NULL;
+
+    ogs_assert(mme_ue);
+
+    if (!mme_self()->s10_reanchor_apn[0])
+        return;
+
+    /* only after the HSS accepted the subscriber (see mme_s10_handle_ula) */
+    if (mme_ue->s10.ulr_pending)
+        return;
+
+    enb_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
+    sgw_ue = sgw_ue_find_by_id(mme_ue->sgw_ue_id);
+    if (!enb_ue || !sgw_ue)
+        return;     /* tried again on the next occasion */
+
+    /* one re-anchoring at a time */
+    ogs_list_for_each(&mme_ue->sess_list, sess) {
+        mme_bearer_t *b = mme_default_bearer_in_sess(sess);
+        if (sess->deactivate_esm_cause ==
+                OGS_NAS_ESM_CAUSE_REACTIVATION_REQUESTED && b &&
+            OGS_FSM_CHECK(&b->sm, esm_state_pdn_will_disconnect))
+            return;
+    }
+
+    ogs_list_for_each(&mme_ue->sess_list, sess) {
+        mme_bearer_t *default_bearer = mme_default_bearer_in_sess(sess);
+        const char *apn = sess->session && sess->session->name ?
+            sess->session->name : "?";
+
+        if (!sess->s10_reanchor_pending || !default_bearer)
+            continue;
+
+        if (ogs_list_count(&sess->bearer_list) > 1) {
+            ogs_info("[%s] S10 re-anchor APN[%s]: waits for the dedicated "
+                    "bearer(s) (call in progress) to end",
+                    mme_ue->imsi_bcd, apn);
+            continue;
+        }
+        if (mme_sess_count(mme_ue) < 2) {
+            /* deactivating the last PDN connection would detach the UE */
+            ogs_warn("[%s] S10 re-anchor APN[%s]: last PDN connection, "
+                    "kept on the source PGW", mme_ue->imsi_bcd, apn);
+            sess->s10_reanchor_pending = false;
+            continue;
+        }
+        if (!OGS_FSM_CHECK(&default_bearer->sm, esm_state_active))
+            continue;
+
+        sess->s10_reanchor_pending = false;
+        sess->deactivate_esm_cause = OGS_NAS_ESM_CAUSE_REACTIVATION_REQUESTED;
+        sess->pti = OGS_NAS_PROCEDURE_TRANSACTION_IDENTITY_UNASSIGNED;
+
+        /*
+         * The APN's next PDN connection: PGW from this MME's configuration
+         * and a new UE address (not the source PGW's from the relocation)
+         */
+        if (sess->session) {
+            memset(&sess->session->smf_ip, 0, sizeof(sess->session->smf_ip));
+            memset(&sess->session->ue_ip, 0, sizeof(sess->session->ue_ip));
+        }
+
+        ogs_info("[%s] S10 re-anchor APN[%s] EBI[%d]: released at the source "
+                "PGW, UE asked to re-establish it here (ESM cause #39)",
+                mme_ue->imsi_bcd, apn, default_bearer->ebi);
+
+        OGS_FSM_TRAN(&default_bearer->sm, esm_state_pdn_will_disconnect);
+        r = mme_gtp_send_delete_session_request(enb_ue, sgw_ue, sess,
+                OGS_GTP_DELETE_SEND_DEACTIVATE_BEARER_CONTEXT_REQUEST);
+        ogs_expect(r == OGS_OK);
+        return;
+    }
+}
+
+/*
+ * Update Location Answer after an S10 relocation. The UE context stays
+ * as built from the relocation: only the subscription-level data that
+ * may differ is taken (the sessions in use are not rebuilt, unlike
+ * mme_s6a_handle_ula() for attach/TAU).
+ */
+void mme_s10_handle_ula(mme_ue_t *mme_ue, ogs_diam_s6a_message_t *s6a_message)
+{
+    ogs_subscription_data_t *subscription_data = NULL;
+
+    ogs_assert(mme_ue);
+    ogs_assert(s6a_message);
+
+    mme_ue->s10.ulr_pending = false;
+    subscription_data = &s6a_message->ula_message.subscription_data;
+
+    if (s6a_message->result_code != ER_DIAMETER_SUCCESS) {
+        ogs_error("[%s] S10: Update Location failed [%d]: the HSS still "
+                "has the previous serving MME", mme_ue->imsi_bcd,
+                s6a_message->result_code);
+        mme_s10_reanchor_cancel(mme_ue,
+                "subscriber not accepted by this HSS");
+        return;
+    }
+
+    if (subscription_data->ambr.uplink || subscription_data->ambr.downlink)
+        memcpy(&mme_ue->ambr, &subscription_data->ambr,
+                sizeof(ogs_bitrate_t));
+    if (subscription_data->num_of_slice >= 1)
+        mme_ue->context_identifier =
+            subscription_data->slice[0].context_identifier;
+
+    ogs_info("[%s] S10: Update Location accepted, this MME is the serving "
+            "MME in the HSS", mme_ue->imsi_bcd);
+
+    /* The subscriber is known here: the PDNs can be re-created locally */
+    mme_s10_reanchor_next(mme_ue);
+}
+
+/*
+ * Re-anchoring is not possible (e.g. Update Location failed): keep every
+ * PDN on the source PGW, as without s10_reanchor_apn. The UE's traffic
+ * goes on through this MME's SGW to the source PGW.
+ */
+void mme_s10_reanchor_cancel(mme_ue_t *mme_ue, const char *reason)
+{
+    bool any = false;
+    mme_sess_t *sess = NULL;
+
+    ogs_assert(mme_ue);
+
+    ogs_list_for_each(&mme_ue->sess_list, sess) {
+        if (sess->s10_reanchor_pending) {
+            sess->s10_reanchor_pending = false;
+            any = true;
+        }
+    }
+    if (any)
+        ogs_warn("[%s] S10 re-anchor skipped (%s): PDNs stay on the source "
+                "PGW", mme_ue->imsi_bcd, reason ? reason : "-");
+}
+
+/*
+ * Target MME: the guard timer started with the Forward Relocation Request
+ * expired before Handover Notify. Whatever the reason (source eNB cancelled
+ * and the Relocation Cancel was lost, target eNB never answered, UE never
+ * arrived), release what was prepared so the UE can be handed over again.
+ */
+/*
+ * Source MME: the relocation away from this MME is over without the UE
+ * arriving on the target (no Forward Relocation Complete Notification
+ * within the guard time, or the UE came back here). The UE stays
+ * registered on this MME with its PDN connections unchanged: only what
+ * was prepared for the handover is undone (Relocation Cancel to the
+ * target MME, indirect forwarding tunnels on the source SGW).
+ */
+void mme_s10_source_abort(mme_ue_t *mme_ue, const char *why)
+{
+    sgw_ue_t *sgw_ue = NULL;
+
+    ogs_assert(mme_ue);
+
+    if (mme_ue->s10.state < MME_S10_SRC_REQUESTED ||
+        mme_ue->s10.state > MME_S10_SRC_PREPARED)
+        return;
+
+    ogs_warn("[%s] S10 handover not completed (%s, state[%d]): relocation "
+            "cancelled, UE kept on this MME with its PDN connections",
+            mme_ue->imsi_bcd, why, mme_ue->s10.state);
+
+    if (mme_ue->s10.guard)
+        ogs_timer_stop(mme_ue->s10.guard);
+
+    /* TS 23.401 5.5.2.5: the target releases what it prepared */
+    if (mme_ue->s10.gnode) {
+        int r = mme_gtp_send_relocation_cancel_request(mme_ue);
+        ogs_expect(r == OGS_OK);
+    }
+
+    /* the step-8 forwarding tunnels on the source SGW (sessions kept) */
+    sgw_ue = sgw_ue_find_by_id(mme_ue->sgw_ue_id);
+    if (mme_ue_have_indirect_tunnel(mme_ue) == true &&
+        sgw_ue && sgw_ue->sgw_s11_teid) {
+        int r = mme_gtp_send_delete_indirect_data_forwarding_tunnel_request(
+                NULL, mme_ue, OGS_GTP_DELETE_INDIRECT_S10_CANCEL);
+        ogs_expect(r == OGS_OK);
+    }
+    mme_ue_clear_indirect_tunnel(mme_ue);
+
+    mme_ue->s10.state = MME_S10_NONE;
+}
+
+void mme_s10_handle_guard_expiry(mme_ue_t *mme_ue)
+{
+    ogs_assert(mme_ue);
+
+    /* Source: no Forward Relocation Complete Notification in time */
+    if (mme_ue->s10.state >= MME_S10_SRC_REQUESTED &&
+        mme_ue->s10.state <= MME_S10_SRC_PREPARED) {
+        mme_s10_source_abort(mme_ue, "no completion within the guard time");
+        return;
+    }
+
+    if (mme_ue->s10.state == MME_S10_SRC_COMPLETING) {
+        enb_ue_t *source_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
+
+        if (source_ue) {
+            /* The source eNB did not answer the UE Context Release */
+            ogs_warn("[%s] S10 source release: UE Context Release not "
+                    "confirmed by the source eNB in time: released locally",
+                    mme_ue->imsi_bcd);
+            enb_ue_deassociate_mme_ue(source_ue, mme_ue);
+            enb_ue_remove(source_ue);
+            mme_s10_source_release_sessions(mme_ue);
+            return;
+        }
+
+        /* The source SGW did not confirm the deletions */
+        ogs_warn("[%s] S10 source release: session deletion not confirmed "
+                "in time: context removed", mme_ue->imsi_bcd);
+        GTP_COUNTER_CLEAR(mme_ue,
+                GTP_COUNTER_DELETE_SESSION_BY_S10_HANDOVER);
+        mme_s10_target_cleanup_done(mme_ue);
+        return;
+    }
+
+    if (mme_ue->s10.state == MME_S10_TGT_CLEANUP) {
+        enb_ue_t *target_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
+
+        if (!mme_ue->s10.release_sent) {
+            /*
+             * The SGW did not confirm every Delete Session Request (lost,
+             * or answered on a path that does not count them): go on.
+             */
+            ogs_warn("[%s] S10 cleanup: session deletion not confirmed in "
+                    "time: releasing the context", mme_ue->imsi_bcd);
+            GTP_COUNTER_CLEAR(mme_ue,
+                    GTP_COUNTER_DELETE_SESSION_BY_S10_HANDOVER);
+            mme_s10_target_cleanup_done(mme_ue);
+            return;
+        }
+
+        /* The target eNB did not answer the UE Context Release Command */
+        ogs_warn("[%s] S10 cleanup: UE Context Release not confirmed by "
+                "the target eNB in time: context removed", mme_ue->imsi_bcd);
+        mme_ue_remove(mme_ue);
+        if (target_ue)
+            enb_ue_remove(target_ue);
+        return;
+    }
+
+    if (mme_ue->s10.state < MME_S10_TGT_CREATING ||
+        mme_ue->s10.state > MME_S10_TGT_PREPARED)
+        return;
+
+    ogs_warn("[%s] S10 guard timer expired in state[%d]: releasing the "
+            "prepared relocation", mme_ue->imsi_bcd, mme_ue->s10.state);
+    mme_s10_target_fail(mme_ue, OGS_GTP2_CAUSE_RELOCATION_FAILURE,
+            "no Handover Notify in time");
+}
+
+/*
+ * The UE is detached (UE-, MME- or HSS-initiated, implicit detach) while
+ * an S10 relocation is unfinished: the relocation is over. The detach
+ * removes the sessions; here only the relocation state goes, so the
+ * context is released normally and a new handover is not refused with
+ * "relocation in progress".
+ */
+void mme_s10_release_on_detach(mme_ue_t *mme_ue)
+{
+    ogs_assert(mme_ue);
+
+    /*
+     * Nothing to do, or already being released with its own end
+     * (target cleanup has its timer, the source side completes).
+     */
+    if (mme_ue->s10.state == MME_S10_NONE ||
+        mme_ue->s10.state == MME_S10_TGT_CLEANUP ||
+        mme_ue->s10.state == MME_S10_SRC_COMPLETING)
+        return;
+
+    ogs_warn("[%s] UE detached during S10 relocation state[%d]: "
+            "relocation released", mme_ue->imsi_bcd, mme_ue->s10.state);
+
+    if (mme_ue->s10.guard)
+        ogs_timer_stop(mme_ue->s10.guard);
+
+    /*
+     * source: the peer prepared resources for this UE; cancel them
+     * (the peer ignores it unless it is still the target)
+     */
+    if (mme_ue->s10.state >= MME_S10_SRC_REQUESTED &&
+        mme_ue->s10.state <= MME_S10_SRC_PREPARED) {
+        int r = mme_gtp_send_relocation_cancel_request(mme_ue);
+        ogs_expect(r == OGS_OK);
+    }
+
+    /* target: a Forward Relocation Request still waits for its answer */
+    if (mme_ue->s10.state >= MME_S10_TGT_CREATING &&
+        mme_ue->s10.state <= MME_S10_TGT_PREPARED &&
+        mme_ue->s10.xact_id != OGS_INVALID_POOL_ID) {
+        ogs_pkbuf_t *pkbuf = mme_s10_build_forward_relocation_response(
+                OGS_GTP2_FORWARD_RELOCATION_RESPONSE_TYPE,
+                OGS_GTP2_CAUSE_RELOCATION_FAILURE);
+        if (pkbuf)
+            reply_pending_request(mme_ue, pkbuf);
+    }
+
+    mme_ue->s10.xact_id = OGS_INVALID_POOL_ID;
+    mme_ue->s10.release_sent = false;
+    mme_ue->s10.state = MME_S10_NONE;
+    mme_ue_clear_indirect_tunnel(mme_ue);
+}
+
+/*
+ * Target MME, TS 23.401 5.5.2.5 / TS 29.274 7.3.16: the source cancelled
+ * the handover. Release the target eNB context and the target SGW
+ * sessions (local only), then answer.
+ */
+void mme_s10_handle_relocation_cancel_request(
+        ogs_gtp_xact_t *xact, uint32_t teid,
+        ogs_gtp2_relocation_cancel_request_t *req)
+{
+    int rv;
+    char imsi_bcd[OGS_MAX_IMSI_BCD_LEN+1] = "";
+    uint8_t cause_value = OGS_GTP2_CAUSE_REQUEST_ACCEPTED;
+    ogs_gtp2_header_t h;
+    ogs_pkbuf_t *pkbuf = NULL;
+    mme_ue_t *mme_ue = NULL;
+
+    ogs_assert(xact);
+    ogs_assert(req);
+
+    if (teid)
+        mme_ue = mme_ue_find_by_s11_local_teid(teid);
+    if (!mme_ue && req->imsi.presence && req->imsi.data && req->imsi.len) {
+        ogs_buffer_to_bcd(req->imsi.data, req->imsi.len, imsi_bcd);
+        mme_ue = mme_ue_find_by_imsi_bcd(imsi_bcd);
+    }
+
+    if (!mme_ue) {
+        ogs_warn("Relocation Cancel Request: no context (TEID[0x%x] "
+                "IMSI[%s])", teid, imsi_bcd);
+        cause_value = OGS_GTP2_CAUSE_CONTEXT_NOT_FOUND;
+    } else if (mme_ue->s10.state >= MME_S10_TGT_CREATING &&
+               mme_ue->s10.state <= MME_S10_TGT_PREPARED) {
+        ogs_info("[%s] S10 Relocation Cancel Request in state[%d]: "
+                "releasing the prepared relocation", mme_ue->imsi_bcd,
+                mme_ue->s10.state);
+        /* any pending Forward Relocation Request is answered there too */
+        mme_s10_target_fail(mme_ue, OGS_GTP2_CAUSE_RELOCATION_FAILURE,
+                "Relocation Cancel from the source MME");
+        mme_ue = NULL;      /* may be gone */
+    } else {
+        /* nothing prepared, or the UE has already arrived: nothing to do */
+        ogs_info("[%s] S10 Relocation Cancel Request in state[%d]: ignored",
+                mme_ue->imsi_bcd, mme_ue->s10.state);
+    }
+
+    memset(&h, 0, sizeof(ogs_gtp2_header_t));
+    h.type = OGS_GTP2_RELOCATION_CANCEL_RESPONSE_TYPE;
+    h.teid = (mme_ue && mme_ue->s10.peer_teid) ? mme_ue->s10.peer_teid : 0;
+
+    pkbuf = mme_s10_build_relocation_cancel_response(h.type, cause_value);
+    if (!pkbuf) {
+        ogs_error("mme_s10_build_relocation_cancel_response() failed");
+        return;
+    }
+    rv = ogs_gtp_xact_update_tx(xact, &h, pkbuf);
+    if (rv != OGS_OK) {
+        ogs_error("ogs_gtp_xact_update_tx() failed");
+        return;
+    }
+    rv = ogs_gtp_xact_commit(xact);
+    ogs_expect(rv == OGS_OK);
+}
+
+/* Source MME: answer to our Relocation Cancel Request */
+void mme_s10_handle_relocation_cancel_response(
+        ogs_gtp_xact_t *xact, ogs_gtp2_relocation_cancel_response_t *rsp)
+{
+    int rv;
+    uint8_t cause_value = OGS_GTP2_CAUSE_UNDEFINED_VALUE;
+    mme_ue_t *mme_ue = NULL;
+
+    ogs_assert(xact);
+    ogs_assert(rsp);
+
+    mme_ue = mme_ue_find_by_id(OGS_POINTER_TO_UINT(xact->data));
+
+    rv = ogs_gtp_xact_commit(xact);
+    ogs_expect(rv == OGS_OK);
+
+    if (rsp->cause.presence && rsp->cause.data) {
+        ogs_gtp2_cause_t *cause = rsp->cause.data;
+        cause_value = cause->value;
+    }
+    ogs_info("[%s] S10 Relocation Cancel Response: cause[%d]",
+            mme_ue ? mme_ue->imsi_bcd : "?", cause_value);
+}
+
+/*
+ * Target MME, TS 23.401 step 21a/b: the forwarding timer started at the
+ * end of the handover expired (or a new handover starts): delete the
+ * indirect forwarding tunnels on this MME's SGW.
+ */
+void mme_s10_target_forwarding_done(mme_ue_t *mme_ue)
+{
+    int r;
+    enb_ue_t *enb_ue = NULL;
+    sgw_ue_t *sgw_ue = NULL;
+
+    ogs_assert(mme_ue);
+
+    ogs_timer_stop(mme_ue->s10.fwd);
+
+    if (mme_ue_have_indirect_tunnel(mme_ue) != true)
+        return;
+
+    sgw_ue = sgw_ue_find_by_id(mme_ue->sgw_ue_id);
+    enb_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
+
+    /*
+     * Clear first: the fields may be reused at once by a new handover;
+     * the SGW deletes all forwarding tunnels of the UE anyway.
+     */
+    mme_ue_clear_indirect_tunnel(mme_ue);
+
+    if (!sgw_ue || !sgw_ue->sgw_s11_teid)
+        return;
+
+    ogs_info("[%s] S10: Delete Indirect Data Forwarding Tunnel to the "
+            "target SGW", mme_ue->imsi_bcd);
+    r = mme_gtp_send_delete_indirect_data_forwarding_tunnel_request(
+            enb_ue, mme_ue, OGS_GTP_DELETE_INDIRECT_S10_TARGET);
+    ogs_expect(r == OGS_OK);
 }
