@@ -91,7 +91,7 @@ static mme_bearer_t *attach_bearer(ogs_pool_id_t id)
 }
 static int attach_paging(mme_ue_t *ue, S1AP_CNDomain_t domain)
 { f->pages++; return OGS_OK; }
-static int attach_modify_bearer(mme_bearer_t *bearer, int qos, int tft)
+static int attach_modify_bearer(mme_bearer_t *bearer, ogs_gtp_xact_t *xact)
 { f->modifies++; return OGS_OK; }
 static int attach_commit(ogs_gtp_xact_t *xact)
 {
@@ -256,7 +256,6 @@ static int attach_release(enb_ue_t *enb, S1AP_Cause_PR group, long cause,
 #define mme_gtp_open attach_gtp_open
 #define mme_gtp_close attach_gtp_close
 #define mme_gtp_send_create_session_request attach_gtp_create_session
-#define mme_gtp_send_create_session_request_now attach_gtp_create_session_now
 #define mme_gtp_send_modify_bearer_request attach_gtp_modify_bearer
 #define mme_gtp_send_delete_session_request attach_gtp_delete_session
 #define mme_gtp_send_delete_all_sessions attach_gtp_delete_all
@@ -283,7 +282,6 @@ static int attach_release(enb_ue_t *enb, S1AP_Cause_PR group, long cause,
 #undef mme_gtp_open
 #undef mme_gtp_close
 #undef mme_gtp_send_create_session_request
-#undef mme_gtp_send_create_session_request_now
 #undef mme_gtp_send_modify_bearer_request
 #undef mme_gtp_send_delete_session_request
 #undef mme_gtp_send_delete_all_sessions

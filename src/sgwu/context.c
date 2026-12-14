@@ -106,13 +106,19 @@ int sgwu_context_parse_config(void)
     ogs_yaml_iter_init(&root_iter, document);
     while (ogs_yaml_iter_next(&root_iter)) {
         const char *root_key = ogs_yaml_iter_key(&root_iter);
-        ogs_assert(root_key);
+        if (!root_key) {
+            ogs_error("Invalid top-level configuration key");
+            return OGS_ERROR;
+        }
         if (!strcmp(root_key, "sgwu")) {
             ogs_yaml_iter_t sgwu_iter;
             ogs_yaml_iter_recurse(&root_iter, &sgwu_iter);
             while (ogs_yaml_iter_next(&sgwu_iter)) {
                 const char *sgwu_key = ogs_yaml_iter_key(&sgwu_iter);
-                ogs_assert(sgwu_key);
+                if (!sgwu_key) {
+                    ogs_error("Invalid key in sgwu");
+                    return OGS_ERROR;
+                }
                 if (!strcmp(sgwu_key, "gtpu")) {
                     /* handle config in gtp library */
                 } else if (!strcmp(sgwu_key, "pfcp")) {
@@ -235,7 +241,7 @@ sgwu_sess_t *sgwu_sess_find_by_id(ogs_pool_id_t id)
 }
 
 sgwu_sess_t *sgwu_sess_add_by_message(
-        ogs_pfcp_message_t *message, bool *created)
+        ogs_pfcp_message_t *message, bool *created, uint8_t *cause_value)
 {
     sgwu_sess_t *sess = NULL;
 
@@ -246,13 +252,17 @@ sgwu_sess_t *sgwu_sess_add_by_message(
 
     ogs_assert(created);
     *created = false;
+    ogs_assert(cause_value);
+    *cause_value = OGS_PFCP_CAUSE_REQUEST_ACCEPTED;
 
     if (req->cp_f_seid.presence == 0) {
         ogs_error("No CP F-SEID");
+        *cause_value = OGS_PFCP_CAUSE_MANDATORY_IE_MISSING;
         return NULL;
     }
     if (ogs_pfcp_parse_f_seid(&f_seid, &req->cp_f_seid) == 0) {
         ogs_error("Invalid CP F-SEID");
+        *cause_value = OGS_PFCP_CAUSE_MANDATORY_IE_INCORRECT;
         return NULL;
     }
 
@@ -261,6 +271,7 @@ sgwu_sess_t *sgwu_sess_add_by_message(
         sess = sgwu_sess_add(&f_seid);
         if (!sess) {
             ogs_error("No Session Context");
+            *cause_value = OGS_PFCP_CAUSE_NO_RESOURCES_AVAILABLE;
             return NULL;
         }
         *created = true;

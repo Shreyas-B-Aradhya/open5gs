@@ -37,11 +37,18 @@ void test_cx_final(void);
 
 void test_rx_send_aar_audio(uint8_t **rx_sid,
         test_sess_t *sess, int id_type, int qos_type, int flow_type);
+void test_rx_send_aar_media(uint8_t **rx_sid,
+        test_sess_t *sess, int id_type, int qos_type, int flow_type,
+        uint32_t media_type);
 void test_rx_send_aar_video(uint8_t **rx_sid, test_sess_t *sess, int id_type);
 void test_rx_send_aar_ctrl(uint8_t **rx_sid, test_sess_t *sess, int id_type);
 void test_rx_send_str(uint8_t *rx_sid);
 
 void test_cx_send_uar(test_ue_t *test_ue, int id_type);
+void test_cx_send_uar_with_user_name(test_ue_t *test_ue, const char *user_name);
+extern bool test_cx_uaa_received;
+extern bool test_cx_uaa_experimental;
+extern uint32_t test_cx_uaa_result_code;
 
 #ifdef __cplusplus
 }

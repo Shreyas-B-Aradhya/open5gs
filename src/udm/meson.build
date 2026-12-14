@@ -47,7 +47,7 @@ udm_sources = files('''
     ../main.c
 '''.split())
 
-executable('open5gs-udmd',
+udm_exe = executable('open5gs-udmd',
     sources : udm_sources,
     c_args : ['-DDEFAULT_CONFIG_FILENAME="@0@/udm.yaml"'.format(open5gs_sysconfdir),'-DENABLE_LICENSE_CHECK'],
     include_directories : [srcinc, incdir_license],

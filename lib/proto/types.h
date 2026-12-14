@@ -598,8 +598,9 @@ typedef struct ogs_pcc_rule_s {
 #define OGS_PCC_RULE_TYPE_REMOVE                2
     uint8_t type;
 
-    char *id;   /* 5GC */
-    char *name; /* EPC */
+    char *id;     /* 5GC: PCC Rule Id */
+    char *qos_id; /* 5GC: referenced QoS Data Id */
+    char *name;   /* EPC */
 
     ogs_flow_t flow[OGS_MAX_NUM_OF_FLOW_IN_PCC_RULE];
     int num_of_flow;
@@ -626,6 +627,10 @@ typedef struct ogs_pcc_rule_s {
             (__dST)->id = ogs_strdup((__sRC)->id); \
             ogs_assert((__dST)->id); \
         } \
+        if ((__sRC)->qos_id) { \
+            (__dST)->qos_id = ogs_strdup((__sRC)->qos_id); \
+            ogs_assert((__dST)->qos_id); \
+        } \
         for (__iNDEX = 0; __iNDEX < (__sRC)->num_of_flow; __iNDEX++) { \
             (__dST)->flow[__iNDEX].direction = \
                 (__sRC)->flow[__iNDEX].direction; \
@@ -645,6 +650,8 @@ typedef struct ogs_pcc_rule_s {
         ogs_assert((__pCCrULE) != NULL); \
         if ((__pCCrULE)->id) \
             ogs_free((__pCCrULE)->id); \
+        if ((__pCCrULE)->qos_id) \
+            ogs_free((__pCCrULE)->qos_id); \
         if ((__pCCrULE)->name) \
             ogs_free((__pCCrULE)->name); \
         for (__pCCrULE_iNDEX = 0; \
@@ -1249,6 +1256,13 @@ int ogs_pcc_rule_num_of_flow_equal_to_media(
         ogs_pcc_rule_t *pcc_rule, ogs_media_component_t *media_component);
 int ogs_pcc_rule_install_flow_from_media(
         ogs_pcc_rule_t *pcc_rule, ogs_media_component_t *media_component);
+/*
+ * Standardized non-GBR QCI/5QI values (TS 23.203 Table 6.1.7-A,
+ * TS 23.501 Table 5.7.4-1). Operator specific values have no
+ * standardized resource type and are not included.
+ */
+bool ogs_qos_index_is_non_gbr(uint8_t index);
+
 int ogs_pcc_rule_update_qos_from_media(
         ogs_pcc_rule_t *pcc_rule, ogs_media_component_t *media_component);
 bool ogs_pcc_rule_update_arp_from_media(

@@ -72,6 +72,7 @@ static int hss_ogs_diam_swx_mar_cb(struct msg **msg, struct avp *avp,
 {
     int rv, ret;
     uint32_t result_code = 0;
+    uint32_t experimental_result_code = 0;
     struct msg *ans = NULL, *qry = NULL;
     struct avp *sip_auth_data_item_avp = NULL;
     struct avp *authentication_scheme_avp = NULL;
@@ -122,7 +123,7 @@ static int hss_ogs_diam_swx_mar_cb(struct msg **msg, struct avp *avp,
     ans = *msg;
 
     /* Get User-Name AVP (Mandatory) */
-    ret = fd_msg_search_avp(qry, ogs_diam_user_name, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_user_name, &avp);
     if (ret != 0) {
         ogs_error("Failed to search User-Name AVP");
         result_code = OGS_DIAM_MISSING_AVP;
@@ -163,7 +164,7 @@ static int hss_ogs_diam_swx_mar_cb(struct msg **msg, struct avp *avp,
     }
 
     /* Get the SIP-Auth-Data-Item AVP (Mandatory) */
-    ret = fd_msg_search_avp(
+    ret = ogs_diam_msg_search_avp(
             qry, ogs_diam_cx_sip_auth_data_item, &sip_auth_data_item_avp);
     if (ret != 0) {
         ogs_error("Failed to search SIP-Auth-Data-Item AVP");
@@ -188,7 +189,7 @@ static int hss_ogs_diam_swx_mar_cb(struct msg **msg, struct avp *avp,
     }
 
     /* Get the Authentication-Scheme AVP */
-    ret = fd_msg_search_avp(sip_auth_data_item_avp,
+    ret = ogs_diam_msg_search_avp(sip_auth_data_item_avp,
             ogs_diam_cx_sip_authentication_scheme, &authentication_scheme_avp);
     if (ret == 0 && authentication_scheme_avp) {
         ret = fd_msg_avp_hdr(authentication_scheme_avp, &hdr);
@@ -210,7 +211,7 @@ static int hss_ogs_diam_swx_mar_cb(struct msg **msg, struct avp *avp,
             OGS_DIAM_SWX_AUTH_SCHEME_EAP_AKA) != 0) {
         ogs_error("Authentication-Scheme[%s] is not supported",
                     authentication_scheme);
-        result_code = OGS_DIAM_CX_ERROR_AUTH_SCHEME_NOT_SUPPORTED;
+        experimental_result_code = OGS_DIAM_CX_ERROR_AUTH_SCHEME_NOT_SUPPORTED;
         error_occurred = 1;
         goto out;
     }
@@ -219,7 +220,7 @@ static int hss_ogs_diam_swx_mar_cb(struct msg **msg, struct avp *avp,
     rv = hss_db_auth_info(imsi_bcd, &auth_info);
     if (rv != OGS_OK) {
         ogs_error("Cannot get IMS-Data for IMSI: %s", imsi_bcd);
-        result_code = OGS_DIAM_CX_ERROR_USER_UNKNOWN;
+        experimental_result_code = OGS_DIAM_CX_ERROR_USER_UNKNOWN;
         error_occurred = 1;
         goto out;
     }
@@ -235,7 +236,7 @@ static int hss_ogs_diam_swx_mar_cb(struct msg **msg, struct avp *avp,
         milenage_opc(auth_info.k, auth_info.op, opc);
 
     /* Get the SIP-Authorization AVP */
-    ret = fd_msg_search_avp(sip_auth_data_item_avp,
+    ret = ogs_diam_msg_search_avp(sip_auth_data_item_avp,
             ogs_diam_cx_sip_authorization, &sip_authorization_avp);
     if (ret == 0 && sip_authorization_avp) {
         ret = fd_msg_avp_hdr(sip_authorization_avp, &hdr);
@@ -272,7 +273,8 @@ static int hss_ogs_diam_swx_mar_cb(struct msg **msg, struct avp *avp,
                 ogs_log_print(OGS_LOG_ERROR, "SQN: ");
                 ogs_log_hexdump(OGS_LOG_ERROR, sqn, OGS_SQN_LEN);
 
-                result_code = OGS_DIAM_CX_ERROR_AUTH_SCHEME_NOT_SUPPORTED;
+                experimental_result_code =
+                        OGS_DIAM_CX_ERROR_AUTH_SCHEME_NOT_SUPPORTED;
                 error_occurred = 1;
                 goto out;
             }
@@ -282,7 +284,7 @@ static int hss_ogs_diam_swx_mar_cb(struct msg **msg, struct avp *avp,
     rv = hss_db_update_sqn(imsi_bcd, auth_info.rand, auth_info.sqn);
     if (rv != OGS_OK) {
         ogs_error("Cannot update rand and sqn for IMSI: %s", imsi_bcd);
-        result_code = OGS_DIAM_CX_ERROR_IN_ASSIGNMENT_TYPE;
+        experimental_result_code = OGS_DIAM_CX_ERROR_IN_ASSIGNMENT_TYPE;
         error_occurred = 1;
         goto out;
     }
@@ -290,7 +292,7 @@ static int hss_ogs_diam_swx_mar_cb(struct msg **msg, struct avp *avp,
     rv = hss_db_increment_sqn(imsi_bcd);
     if (rv != OGS_OK) {
         ogs_error("Cannot increment sqn for IMSI: %s", imsi_bcd);
-        result_code = OGS_DIAM_CX_ERROR_IN_ASSIGNMENT_TYPE;
+        experimental_result_code = OGS_DIAM_CX_ERROR_IN_ASSIGNMENT_TYPE;
         error_occurred = 1;
         goto out;
     }
@@ -583,10 +585,8 @@ out:
         ret = ogs_diam_message_vendor_specific_appid_set(
                 ans, OGS_DIAM_SWX_APPLICATION_ID);
 
-        /* Set the Experimental-Result, Origin-Host and Origin-Realm AVPs */
-        if (result_code != 0) {
-            ret = ogs_diam_message_experimental_rescode_set(ans, result_code);
-        }
+        /* Set the result, Origin-Host and Origin-Realm AVPs */
+        hss_fd_set_result(ans, result_code, experimental_result_code);
 
         /* Set the User-Name AVP */
         if (user_name) {
@@ -636,6 +636,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
 {
     int rv, ret;
     uint32_t result_code = 0;
+    uint32_t experimental_result_code = 0;
     int error_occurred = 0;
 
     struct msg *ans = NULL, *qry = NULL;
@@ -670,13 +671,13 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
     if (ret != 0) {
         ogs_error("Failed to create answer message");
         error_occurred = 1;
-        result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+        result_code = OGS_DIAM_UNABLE_TO_COMPLY;
         goto out;
     }
     ans = *msg;
 
     /* Get User-Name AVP (Mandatory) */
-    ret = fd_msg_search_avp(qry, ogs_diam_user_name, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_user_name, &avp);
     if (ret != 0) {
         ogs_error("Failed to search User-Name AVP");
         result_code = OGS_DIAM_MISSING_AVP;
@@ -720,13 +721,13 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
     rv = hss_db_subscription_data(imsi_bcd, &subscription_data);
     if (rv != OGS_OK) {
         ogs_error("Cannot get Subscription-Data for IMSI:'%s'", imsi_bcd);
-        result_code = OGS_DIAM_S6A_ERROR_USER_UNKNOWN;
+        experimental_result_code = OGS_DIAM_S6A_ERROR_USER_UNKNOWN;
         error_occurred = 1;
         goto out;
     }
 
     /* Get Server-Assignment-Type AVP (Mandatory) */
-    ret = fd_msg_search_avp(qry,
+    ret = ogs_diam_msg_search_avp(qry,
             ogs_diam_cx_server_assignment_type, &avp);
     if (ret != 0) {
         ogs_error("Failed to search Server-Assignment-Type AVP");
@@ -772,7 +773,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
         ret = fd_msg_avp_new(ogs_diam_swx_non_3gpp_user_data, 0, &avp);
         if (ret != 0) {
             ogs_error("Failed to create Non-3GPP-User-Data AVP");
-            result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+            result_code = OGS_DIAM_UNABLE_TO_COMPLY;
             error_occurred = 1;
             goto out;
         }
@@ -783,7 +784,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                     &avp_subscription_id);
             if (ret != 0) {
                 ogs_error("Failed to create Subscription-Id AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -792,7 +793,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                     &avp_subscription_id_type);
             if (ret != 0) {
                 ogs_error("Failed to create Subscription-Id-Type AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -801,7 +802,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
             ret = fd_msg_avp_setvalue(avp_subscription_id_type, &val);
             if (ret != 0) {
                 ogs_error("Failed to set Subscription-Id-Type value");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -810,7 +811,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                     avp_subscription_id_type);
             if (ret != 0) {
                 ogs_error("Failed to add Subscription-Id-Type AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -819,7 +820,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                     &avp_subscription_id_data);
             if (ret != 0) {
                 ogs_error("Failed to create Subscription-Id-Data AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -829,7 +830,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
             ret = fd_msg_avp_setvalue(avp_subscription_id_data, &val);
             if (ret != 0) {
                 ogs_error("Failed to set Subscription-Id-Data value");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -838,7 +839,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                     avp_subscription_id_data);
             if (ret != 0) {
                 ogs_error("Failed to add Subscription-Id-Data AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -846,7 +847,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
             ret = fd_msg_avp_add(avp, MSG_BRW_LAST_CHILD, avp_subscription_id);
             if (ret != 0) {
                 ogs_error("Failed to add Subscription-Id AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -857,7 +858,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                 &avp_non_3gpp_ip_access);
         if (ret != 0) {
             ogs_error("Failed to create Non-3GPP-IP-Access AVP");
-            result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+            result_code = OGS_DIAM_UNABLE_TO_COMPLY;
             error_occurred = 1;
             goto out;
         }
@@ -866,7 +867,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
         ret = fd_msg_avp_setvalue(avp_non_3gpp_ip_access, &val);
         if (ret != 0) {
             ogs_error("Failed to set Non-3GPP-IP-Access value");
-            result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+            result_code = OGS_DIAM_UNABLE_TO_COMPLY;
             error_occurred = 1;
             goto out;
         }
@@ -874,7 +875,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
         ret = fd_msg_avp_add(avp, MSG_BRW_LAST_CHILD, avp_non_3gpp_ip_access);
         if (ret != 0) {
             ogs_error("Failed to add Non-3GPP-IP-Access AVP");
-            result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+            result_code = OGS_DIAM_UNABLE_TO_COMPLY;
             error_occurred = 1;
             goto out;
         }
@@ -884,7 +885,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                 &avp_non_3gpp_ip_access_apn);
         if (ret != 0) {
             ogs_error("Failed to create Non-3GPP-IP-Access-APN AVP");
-            result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+            result_code = OGS_DIAM_UNABLE_TO_COMPLY;
             error_occurred = 1;
             goto out;
         }
@@ -893,7 +894,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
         ret = fd_msg_avp_setvalue(avp_non_3gpp_ip_access_apn, &val);
         if (ret != 0) {
             ogs_error("Failed to set Non-3GPP-IP-Access-APN value");
-            result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+            result_code = OGS_DIAM_UNABLE_TO_COMPLY;
             error_occurred = 1;
             goto out;
         }
@@ -902,7 +903,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                 avp_non_3gpp_ip_access_apn);
         if (ret != 0) {
             ogs_error("Failed to add Non-3GPP-IP-Access-APN AVP");
-            result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+            result_code = OGS_DIAM_UNABLE_TO_COMPLY;
             error_occurred = 1;
             goto out;
         }
@@ -911,7 +912,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
         ret = fd_msg_avp_new(ogs_diam_s6a_ambr, 0, &avp_ambr);
         if (ret != 0) {
             ogs_error("Failed to create AMBR AVP");
-            result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+            result_code = OGS_DIAM_UNABLE_TO_COMPLY;
             error_occurred = 1;
             goto out;
         }
@@ -920,7 +921,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                 ogs_diam_s6a_max_bandwidth_ul, 0, &avp_max_bandwidth_ul);
         if (ret != 0) {
             ogs_error("Failed to create Max-Bandwidth-UL AVP");
-            result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+            result_code = OGS_DIAM_UNABLE_TO_COMPLY;
             error_occurred = 1;
             goto out;
         }
@@ -929,7 +930,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
         ret = fd_msg_avp_setvalue(avp_max_bandwidth_ul, &val);
         if (ret != 0) {
             ogs_error("Failed to set Max-Bandwidth-UL value");
-            result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+            result_code = OGS_DIAM_UNABLE_TO_COMPLY;
             error_occurred = 1;
             goto out;
         }
@@ -938,7 +939,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                 avp_ambr, MSG_BRW_LAST_CHILD, avp_max_bandwidth_ul);
         if (ret != 0) {
             ogs_error("Failed to add Max-Bandwidth-UL AVP");
-            result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+            result_code = OGS_DIAM_UNABLE_TO_COMPLY;
             error_occurred = 1;
             goto out;
         }
@@ -947,7 +948,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                 ogs_diam_s6a_max_bandwidth_dl, 0, &avp_max_bandwidth_dl);
         if (ret != 0) {
             ogs_error("Failed to create Max-Bandwidth-DL AVP");
-            result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+            result_code = OGS_DIAM_UNABLE_TO_COMPLY;
             error_occurred = 1;
             goto out;
         }
@@ -956,7 +957,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
         ret = fd_msg_avp_setvalue(avp_max_bandwidth_dl, &val);
         if (ret != 0) {
             ogs_error("Failed to set Max-Bandwidth-DL value");
-            result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+            result_code = OGS_DIAM_UNABLE_TO_COMPLY;
             error_occurred = 1;
             goto out;
         }
@@ -965,7 +966,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                 avp_ambr, MSG_BRW_LAST_CHILD, avp_max_bandwidth_dl);
         if (ret != 0) {
             ogs_error("Failed to add Max-Bandwidth-DL AVP");
-            result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+            result_code = OGS_DIAM_UNABLE_TO_COMPLY;
             error_occurred = 1;
             goto out;
         }
@@ -973,7 +974,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
         ret = fd_msg_avp_add(avp, MSG_BRW_LAST_CHILD, avp_ambr);
         if (ret != 0) {
             ogs_error("Failed to add AMBR AVP");
-            result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+            result_code = OGS_DIAM_UNABLE_TO_COMPLY;
             error_occurred = 1;
             goto out;
         }
@@ -984,14 +985,16 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
 
         if (!slice_data) {
             ogs_error("[%s] Cannot find S-NSSAI", imsi_bcd);
-            result_code = OGS_DIAM_S6A_ERROR_UNKNOWN_EPS_SUBSCRIPTION;
+            experimental_result_code =
+                    OGS_DIAM_S6A_ERROR_UNKNOWN_EPS_SUBSCRIPTION;
             error_occurred = 1;
             goto out;
         }
 
         if (!slice_data->num_of_session) {
             ogs_error("[%s] No PDN", imsi_bcd);
-            result_code = OGS_DIAM_S6A_ERROR_UNKNOWN_EPS_SUBSCRIPTION;
+            experimental_result_code =
+                    OGS_DIAM_S6A_ERROR_UNKNOWN_EPS_SUBSCRIPTION;
             error_occurred = 1;
             goto out;
         }
@@ -1000,7 +1003,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                 &context_identifier);
         if (ret != 0) {
             ogs_error("Failed to create Context-Identifier AVP");
-            result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+            result_code = OGS_DIAM_UNABLE_TO_COMPLY;
             error_occurred = 1;
             goto out;
         }
@@ -1009,7 +1012,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
         ret = fd_msg_avp_setvalue(context_identifier, &val);
         if (ret != 0) {
             ogs_error("Failed to set Context-Identifier value");
-            result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+            result_code = OGS_DIAM_UNABLE_TO_COMPLY;
             error_occurred = 1;
             goto out;
         }
@@ -1017,7 +1020,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
         ret = fd_msg_avp_add(avp, MSG_BRW_LAST_CHILD, context_identifier);
         if (ret != 0) {
             ogs_error("Failed to add Context-Identifier AVP");
-            result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+            result_code = OGS_DIAM_UNABLE_TO_COMPLY;
             error_occurred = 1;
             goto out;
         }
@@ -1059,7 +1062,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                 &apn_configuration);
             if (ret != 0) {
                 ogs_error("Failed to create APN-Configuration AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1069,7 +1072,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                     &context_identifier_sub);
             if (ret != 0) {
                 ogs_error("Failed to create Context-Identifier AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1078,7 +1081,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
             ret = fd_msg_avp_setvalue(context_identifier_sub, &val);
             if (ret != 0) {
                 ogs_error("Failed to set Context-Identifier value");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1087,7 +1090,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                     MSG_BRW_LAST_CHILD, context_identifier_sub);
             if (ret != 0) {
                 ogs_error("Failed to add Context-Identifier AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1096,7 +1099,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
             ret = fd_msg_avp_new(ogs_diam_s6a_pdn_type, 0, &pdn_type);
             if (ret != 0) {
                 ogs_error("Failed to create PDN-Type AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1105,7 +1108,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
             ret = fd_msg_avp_setvalue(pdn_type, &val);
             if (ret != 0) {
                 ogs_error("Failed to set PDN-Type value");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1114,7 +1117,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                     MSG_BRW_LAST_CHILD, pdn_type);
             if (ret != 0) {
                 ogs_error("Failed to add PDN-Type AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1127,7 +1130,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                         0, &served_party_ip_address);
                 if (ret != 0) {
                     ogs_error("Failed to create Served-Party-IP-Address AVP");
-                    result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                    result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                     error_occurred = 1;
                     goto out;
                 }
@@ -1137,7 +1140,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                 ret = fd_msg_avp_value_encode(&sin, served_party_ip_address);
                 if (ret != 0) {
                     ogs_error("Failed to encode IPv4 address");
-                    result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                    result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                     error_occurred = 1;
                     goto out;
                 }
@@ -1146,7 +1149,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                         served_party_ip_address);
                 if (ret != 0) {
                     ogs_error("Failed to add Served-Party-IP-Address AVP");
-                    result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                    result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                     error_occurred = 1;
                     goto out;
                 }
@@ -1159,7 +1162,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                         0, &served_party_ip_address);
                 if (ret != 0) {
                     ogs_error("Failed to create Served-Party-IP-Address AVP");
-                    result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                    result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                     error_occurred = 1;
                     goto out;
                 }
@@ -1170,7 +1173,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                 ret = fd_msg_avp_value_encode(&sin6, served_party_ip_address);
                 if (ret != 0) {
                     ogs_error("Failed to encode IPv6 address");
-                    result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                    result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                     error_occurred = 1;
                     goto out;
                 }
@@ -1179,7 +1182,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                         served_party_ip_address);
                 if (ret != 0) {
                     ogs_error("Failed to add Served-Party-IP-Address AVP");
-                    result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                    result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                     error_occurred = 1;
                     goto out;
                 }
@@ -1190,7 +1193,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                     &service_selection);
             if (ret != 0) {
                 ogs_error("Failed to create Service-Selection AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1207,7 +1210,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
             ret = fd_msg_avp_setvalue(service_selection, &val);
             if (ret != 0) {
                 ogs_error("Failed to set Service-Selection value");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1216,7 +1219,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                     MSG_BRW_LAST_CHILD, service_selection);
             if (ret != 0) {
                 ogs_error("Failed to add Service-Selection AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1226,7 +1229,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                     &eps_subscribed_qos_profile);
             if (ret != 0) {
                 ogs_error("Failed to create EPS-Subscribed-QoS-Profile AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1235,7 +1238,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                     &qos_class_identifier);
             if (ret != 0) {
                 ogs_error("Failed to create QoS-Class-Identifier AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1244,7 +1247,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
             ret = fd_msg_avp_setvalue(qos_class_identifier, &val);
             if (ret != 0) {
                 ogs_error("Failed to set QoS-Class-Identifier value");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1253,7 +1256,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                     MSG_BRW_LAST_CHILD, qos_class_identifier);
             if (ret != 0) {
                 ogs_error("Failed to add QoS-Class-Identifier AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1263,7 +1266,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                     &allocation_retention_priority);
             if (ret != 0) {
                 ogs_error("Failed to create Allocation-Retention-Priority");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1272,7 +1275,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                     ogs_diam_s6a_priority_level, 0, &priority_level);
             if (ret != 0) {
                 ogs_error("Failed to create Priority-Level AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1281,7 +1284,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
             ret = fd_msg_avp_setvalue(priority_level, &val);
             if (ret != 0) {
                 ogs_error("Failed to set Priority-Level value");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1290,7 +1293,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                 MSG_BRW_LAST_CHILD, priority_level);
             if (ret != 0) {
                 ogs_error("Failed to add Priority-Level AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1299,7 +1302,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                     &pre_emption_capability);
             if (ret != 0) {
                 ogs_error("Failed to create Pre-emption-Capability AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1311,7 +1314,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
             ret = fd_msg_avp_setvalue(pre_emption_capability, &val);
             if (ret != 0) {
                 ogs_error("Failed to set Pre-emption-Capability value");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1320,7 +1323,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                 MSG_BRW_LAST_CHILD, pre_emption_capability);
             if (ret != 0) {
                 ogs_error("Failed to add Pre-emption-Capability AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1329,7 +1332,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                     &pre_emption_vulnerability);
             if (ret != 0) {
                 ogs_error("Failed to create Pre-emption-Vulnerability AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1341,7 +1344,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
             ret = fd_msg_avp_setvalue(pre_emption_vulnerability, &val);
             if (ret != 0) {
                 ogs_error("Failed to set Pre-emption-Vulnerability value");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1350,7 +1353,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                 MSG_BRW_LAST_CHILD, pre_emption_vulnerability);
             if (ret != 0) {
                 ogs_error("Failed to add Pre-emption-Vulnerability AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1359,7 +1362,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                 MSG_BRW_LAST_CHILD, allocation_retention_priority);
             if (ret != 0) {
                 ogs_error("Failed to add Allocation-Retention-Priority AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1368,7 +1371,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                 MSG_BRW_LAST_CHILD, eps_subscribed_qos_profile);
             if (ret != 0) {
                 ogs_error("Failed to add EPS-Subscribed-QoS-Profile AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1379,7 +1382,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                             &mip6_agent_info);
                 if (ret != 0) {
                     ogs_error("Failed to create MIP6-Agent-Info AVP");
-                    result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                    result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                     error_occurred = 1;
                     goto out;
                 }
@@ -1389,7 +1392,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                                 &mip_home_agent_address);
                     if (ret != 0) {
                         ogs_error("Failed to create MIP-Home-Agent-Address");
-                        result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                        result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                         error_occurred = 1;
                         goto out;
                     }
@@ -1399,7 +1402,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                     ret = fd_msg_avp_value_encode(&sin, mip_home_agent_address);
                     if (ret != 0) {
                         ogs_error("Failed to encode SMF IPv4 address");
-                        result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                        result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                         error_occurred = 1;
                         goto out;
                     }
@@ -1408,7 +1411,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                             MSG_BRW_LAST_CHILD, mip_home_agent_address);
                     if (ret != 0) {
                         ogs_error("Failed to add MIP-Home-Agent-Address AVP");
-                        result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                        result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                         error_occurred = 1;
                         goto out;
                     }
@@ -1419,7 +1422,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                                 &mip_home_agent_address);
                     if (ret != 0) {
                         ogs_error("Failed to create MIP-Home-Agent-Address");
-                        result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                        result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                         error_occurred = 1;
                         goto out;
                     }
@@ -1430,7 +1433,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                     ret = fd_msg_avp_value_encode(&sin6, mip_home_agent_address);
                     if (ret != 0) {
                         ogs_error("Failed to encode SMF IPv6 address");
-                        result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                        result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                         error_occurred = 1;
                         goto out;
                     }
@@ -1439,7 +1442,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                             MSG_BRW_LAST_CHILD, mip_home_agent_address);
                     if (ret != 0) {
                         ogs_error("Failed to add MIP-Home-Agent-Address AVP");
-                        result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                        result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                         error_occurred = 1;
                         goto out;
                     }
@@ -1449,7 +1452,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                         MSG_BRW_LAST_CHILD, mip6_agent_info);
                 if (ret != 0) {
                     ogs_error("Failed to add MIP6-Agent-Info AVP");
-                    result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                    result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                     error_occurred = 1;
                     goto out;
                 }
@@ -1458,7 +1461,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                             &pdn_gw_allocation_type);
                 if (ret != 0) {
                     ogs_error("Failed to create PDN-GW-Allocation-Type AVP");
-                    result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                    result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                     error_occurred = 1;
                     goto out;
                 }
@@ -1467,7 +1470,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                 ret = fd_msg_avp_setvalue(pdn_gw_allocation_type, &val);
                 if (ret != 0) {
                     ogs_error("Failed to set PDN-GW-Allocation-Type value");
-                    result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                    result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                     error_occurred = 1;
                     goto out;
                 }
@@ -1476,7 +1479,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                         MSG_BRW_LAST_CHILD, pdn_gw_allocation_type);
                 if (ret != 0) {
                     ogs_error("Failed to add PDN-GW-Allocation-Type AVP");
-                    result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                    result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                     error_occurred = 1;
                     goto out;
                 }
@@ -1487,7 +1490,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                     &vplmn_dynamic_address_allowed);
             if (ret != 0) {
                 ogs_error("Failed to create VPLMN-Dynamic-Address-Allowed");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1496,7 +1499,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
             ret = fd_msg_avp_setvalue(vplmn_dynamic_address_allowed, &val);
             if (ret != 0) {
                 ogs_error("Failed to set VPLMN-Dynamic-Address-Allowed value");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1505,7 +1508,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                     MSG_BRW_LAST_CHILD, vplmn_dynamic_address_allowed);
             if (ret != 0) {
                 ogs_error("Failed to add VPLMN-Dynamic-Address-Allowed AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1519,7 +1522,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                 ret = fd_msg_avp_new(ogs_diam_s6a_ambr, 0, &session_ambr);
                 if (ret != 0) {
                     ogs_error("Failed to create session AMBR AVP");
-                    result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                    result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                     error_occurred = 1;
                     goto out;
                 }
@@ -1528,7 +1531,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                             &session_max_bandwidth_ul);
                 if (ret != 0) {
                     ogs_error("Failed to create session Max-Bandwidth-UL");
-                    result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                    result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                     error_occurred = 1;
                     goto out;
                 }
@@ -1537,7 +1540,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                 ret = fd_msg_avp_setvalue(session_max_bandwidth_ul, &val);
                 if (ret != 0) {
                     ogs_error("Failed to set session Max-Bandwidth-UL value");
-                    result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                    result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                     error_occurred = 1;
                     goto out;
                 }
@@ -1546,7 +1549,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                             session_max_bandwidth_ul);
                 if (ret != 0) {
                     ogs_error("Failed to add session Max-Bandwidth-UL AVP");
-                    result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                    result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                     error_occurred = 1;
                     goto out;
                 }
@@ -1555,7 +1558,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                             &session_max_bandwidth_dl);
                 if (ret != 0) {
                     ogs_error("Failed to create session Max-Bandwidth-DL");
-                    result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                    result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                     error_occurred = 1;
                     goto out;
                 }
@@ -1564,7 +1567,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                 ret = fd_msg_avp_setvalue(session_max_bandwidth_dl, &val);
                 if (ret != 0) {
                     ogs_error("Failed to set session Max-Bandwidth-DL value");
-                    result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                    result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                     error_occurred = 1;
                     goto out;
                 }
@@ -1573,7 +1576,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                             session_max_bandwidth_dl);
                 if (ret != 0) {
                     ogs_error("Failed to add session Max-Bandwidth-DL AVP");
-                    result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                    result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                     error_occurred = 1;
                     goto out;
                 }
@@ -1582,7 +1585,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                         MSG_BRW_LAST_CHILD, session_ambr);
                 if (ret != 0) {
                     ogs_error("Failed to add session AMBR AVP");
-                    result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                    result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                     error_occurred = 1;
                     goto out;
                 }
@@ -1592,7 +1595,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
                     MSG_BRW_LAST_CHILD, apn_configuration);
             if (ret != 0) {
                 ogs_error("Failed to add APN-Configuration AVP");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 error_occurred = 1;
                 goto out;
             }
@@ -1601,7 +1604,7 @@ static int hss_ogs_diam_swx_sar_cb(struct msg **msg, struct avp *avp,
         ret = fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, avp);
         if (ret != 0) {
             ogs_error("Failed to add Non-3GPP-User-Data AVP");
-            result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+            result_code = OGS_DIAM_UNABLE_TO_COMPLY;
             error_occurred = 1;
             goto out;
         }
@@ -1703,10 +1706,8 @@ out:
         ret = ogs_diam_message_vendor_specific_appid_set(
                 ans, OGS_DIAM_SWX_APPLICATION_ID);
 
-        /* Set the Experimental-Result, Origin-Host and Origin-Realm AVPs */
-        if (result_code != 0) {
-            ret = ogs_diam_message_experimental_rescode_set(ans, result_code);
-        }
+        /* Set the result, Origin-Host and Origin-Realm AVPs */
+        hss_fd_set_result(ans, result_code, experimental_result_code);
 
         /* Set the Auth-Session-State AVP */
         ret = fd_msg_avp_new(ogs_diam_auth_session_state, 0, &avp);

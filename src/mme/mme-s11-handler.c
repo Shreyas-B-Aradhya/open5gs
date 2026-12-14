@@ -24,7 +24,6 @@
 
 #include "s1ap-path.h"
 #include "mme-gtp-path.h"
-#include "mme-dns.h"
 #include "nas-path.h"
 #include "mme-fd-path.h"
 #include "sgsap-path.h"
@@ -644,10 +643,6 @@ void mme_s11_handle_create_session_response(
     return;
 
 fail:
-    /* DNS-based selection: try the next PGW candidate before giving up */
-    if (mme_dns_retry_on_csr_failure(sess))
-        return;
-
     mme_s11_create_session_fail(enb_ue, mme_ue,
             create_action, fail_cause, fail_reason);
     return;
@@ -1194,7 +1189,15 @@ void mme_s11_handle_create_bearer_request(
     bearer->qos.gbr.downlink = bearer_qos.dl_gbr;
     bearer->qos.gbr.uplink = bearer_qos.ul_gbr;
 
-    if (bearer->qos.mbr.downlink || bearer->qos.mbr.uplink ||
+    if (ogs_qos_index_is_non_gbr(bearer->qos.index)) {
+        /*
+         * TS 29.274 8.15: MBR and GBR are zero for a non-GBR bearer, and
+         * TS 36.413 9.2.1.15: GBR QoS Information applies to GBR bearers
+         * only. Do not make up a GBR from an MBR.
+         */
+        memset(&bearer->qos.mbr, 0, sizeof(bearer->qos.mbr));
+        memset(&bearer->qos.gbr, 0, sizeof(bearer->qos.gbr));
+    } else if (bearer->qos.mbr.downlink || bearer->qos.mbr.uplink ||
         bearer->qos.gbr.downlink || bearer->qos.gbr.uplink) {
         if (bearer->qos.mbr.downlink == 0 ||
             bearer->qos.mbr.downlink > OGS_MAX_BITRATE_S1AP)
@@ -1384,8 +1387,12 @@ void mme_s11_handle_update_bearer_request(
          * Normalize a partially populated MBR/GBR set as in
          * mme_s11_handle_create_bearer_request(), so that it cannot reach
          * the asserts in s1ap_build_e_rab_modify_request().
+         * A non-GBR bearer has none (TS 29.274 8.15, TS 36.413 9.2.1.15).
          */
-        if (bearer->qos.mbr.downlink || bearer->qos.mbr.uplink ||
+        if (ogs_qos_index_is_non_gbr(bearer->qos.index)) {
+            memset(&bearer->qos.mbr, 0, sizeof(bearer->qos.mbr));
+            memset(&bearer->qos.gbr, 0, sizeof(bearer->qos.gbr));
+        } else if (bearer->qos.mbr.downlink || bearer->qos.mbr.uplink ||
             bearer->qos.gbr.downlink || bearer->qos.gbr.uplink) {
             if (bearer->qos.mbr.downlink == 0 ||
                 bearer->qos.mbr.downlink > OGS_MAX_BITRATE_S1AP)
@@ -1429,9 +1436,7 @@ void mme_s11_handle_update_bearer_request(
                     ogs_local_conf()->time.message.gtp.t3_response_duration);
 
             MME_CLEAR_PAGING_INFO(mme_ue);
-            r = nas_eps_send_modify_bearer_context_request(bearer,
-                    req->bearer_contexts.bearer_level_qos.presence,
-                    req->bearer_contexts.tft.presence);
+            r = nas_eps_send_modify_bearer_context_request(bearer, xact);
             ogs_expect(r == OGS_OK);
             ogs_assert(r != OGS_ERROR);
         }
@@ -1451,7 +1456,7 @@ void mme_s11_handle_update_bearer_request(
 
         ogs_assert(OGS_OK ==
             mme_gtp_send_update_bearer_response(
-                bearer, OGS_GTP2_CAUSE_REQUEST_ACCEPTED));
+                bearer, xact, OGS_GTP2_CAUSE_REQUEST_ACCEPTED));
     }
 }
 

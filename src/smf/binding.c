@@ -402,6 +402,17 @@ void smf_bearer_binding(smf_sess_t *sess)
                 continue;
             }
 
+            if (bearer->ebi == 0) {
+                /*
+                 * The Create Bearer Request for this bearer has not been
+                 * answered yet, so there is no EPS Bearer ID to put in
+                 * a Delete Bearer Request.  Delete the bearer when
+                 * the Create Bearer Response arrives.
+                 */
+                bearer->delete_when_created = true;
+                continue;
+            }
+
             /*
              * TS23.214
              * 6.3.1.7 Procedures with modification of bearer
@@ -666,6 +677,15 @@ void smf_qos_flow_binding(smf_sess_t *sess)
                 }
             }
 
+            /* A PCC rule may switch to a different QoS decision. */
+            if (!qos_flow->pcc_rule.qos_id ||
+                strcmp(qos_flow->pcc_rule.qos_id, pcc_rule->qos_id) != 0) {
+                if (qos_flow->pcc_rule.qos_id)
+                    ogs_free(qos_flow->pcc_rule.qos_id);
+                qos_flow->pcc_rule.qos_id = ogs_strdup(pcc_rule->qos_id);
+                ogs_assert(qos_flow->pcc_rule.qos_id);
+            }
+
         /*
          * Only filters not yet installed are added (all of them after a
          * replace above).
@@ -757,6 +777,11 @@ void smf_qos_flow_binding(smf_sess_t *sess)
             if (qos_flow_created == false) {
                 ogs_assert(strcmp(qos_flow->pcc_rule.id, pcc_rule->id) == 0);
 
+                if (qos_flow->qos.index != pcc_rule->qos.index) {
+                    qos_flow->qos.index = pcc_rule->qos.index;
+                    qos_presence = true;
+                }
+
                 /*
                  * ARP can change on its own (e.g. AF resPrio/preemptCap/
                  * preemptVuln over N5), regardless of MBR/GBR.
@@ -775,7 +800,8 @@ void smf_qos_flow_binding(smf_sess_t *sess)
                             pcc_rule->qos.arp.priority_level,
                             pcc_rule->qos.arp.pre_emption_capability,
                             pcc_rule->qos.arp.pre_emption_vulnerability);
-                    qos_flow->qos.arp = pcc_rule->qos.arp;
+                    memcpy(&qos_flow->qos.arp, &pcc_rule->qos.arp,
+                            sizeof(qos_flow->qos.arp));
                     qos_presence = true;
                 }
 

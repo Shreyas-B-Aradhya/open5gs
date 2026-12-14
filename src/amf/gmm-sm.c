@@ -259,15 +259,17 @@ void gmm_state_de_registered(ogs_fsm_t *s, amf_event_t *e)
                         OpenAPI_service_name_nudm_sdm, NULL,
                         amf_nudm_sdm_build_subscription_delete,
                         amf_ue, state, NULL);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
+                if (r != OGS_OK)
+                    ogs_error("[UE:%d] Cannot unsubscribe from UDM SDM [%d]",
+                            amf_ue->id, r);
             } else if (PCF_AM_POLICY_ASSOCIATED(amf_ue)) {
                 r = amf_ue_sbi_discover_and_send(
                     OpenAPI_service_name_npcf_am_policy_control, NULL,
                     amf_npcf_am_policy_control_build_delete,
                     amf_ue, state, NULL);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
+                if (r != OGS_OK)
+                    ogs_error("[UE:%d] Cannot delete PCF AM policy association [%d]",
+                            amf_ue->id, r);
             }
             break;
 
@@ -374,8 +376,9 @@ void gmm_state_de_registered(ogs_fsm_t *s, amf_event_t *e)
                                     NULL,
                                     amf_npcf_am_policy_control_build_delete,
                                     amf_ue, state, NULL);
-                            ogs_expect(r == OGS_OK);
-                            ogs_assert(r != OGS_ERROR);
+                            if (r != OGS_OK)
+                                ogs_error("[UE:%d] Cannot delete PCF AM policy association [%d]",
+                                        amf_ue->id, r);
                         } else {
                             r = nas_5gs_send_de_registration_accept(amf_ue);
                             ogs_expect(r == OGS_OK);
@@ -391,8 +394,11 @@ void gmm_state_de_registered(ogs_fsm_t *s, amf_event_t *e)
                         param.ue_location = true;
                         param.ue_timezone = true;
 
-                        amf_sbi_send_release_all_sessions(
+                        r = amf_sbi_send_release_all_sessions(
                                 NULL, amf_ue, state, &param);
+                        if (r != OGS_OK)
+                            ogs_error("[UE:%d] Cannot send all SM context releases [%d]",
+                                    amf_ue->id, r);
 
                         if (!AMF_SESSION_RELEASE_PENDING(amf_ue) &&
                             amf_sess_xact_count(amf_ue) == xact_count) {
@@ -403,8 +409,9 @@ void gmm_state_de_registered(ogs_fsm_t *s, amf_event_t *e)
                                         NULL,
                                         amf_npcf_am_policy_control_build_delete,
                                         amf_ue, state, NULL);
-                                ogs_expect(r == OGS_OK);
-                                ogs_assert(r != OGS_ERROR);
+                                if (r != OGS_OK)
+                                    ogs_error("[UE:%d] Cannot delete PCF "
+                                            "AM policy association [%d]", amf_ue->id, r);
                             }
                         }
                     }
@@ -527,8 +534,9 @@ void gmm_state_de_registered(ogs_fsm_t *s, amf_event_t *e)
                                 OpenAPI_service_name_nudm_uecm, NULL,
                                 amf_nudm_uecm_build_registration_delete,
                                 amf_ue, state, NULL);
-                        ogs_expect(r == OGS_OK);
-                        ogs_assert(r != OGS_ERROR);
+                        if (r != OGS_OK)
+                            ogs_error("[UE:%d] Cannot deregister UE from UDM [%d]",
+                                    amf_ue->id, r);
                     } else {
                         ogs_fatal("[%s:%d] Invalid state [%d] in (%s:%s)",
                                 amf_ue->supi, state, sbi_message->res_status,
@@ -629,16 +637,18 @@ void gmm_state_de_registered(ogs_fsm_t *s, amf_event_t *e)
                                     OpenAPI_service_name_nausf_auth, NULL,
                                     amf_nausf_auth_build_authenticate_delete,
                                     amf_ue, state, NULL);
-                                ogs_expect(r == OGS_OK);
-                                ogs_assert(r != OGS_ERROR);
+                                if (r != OGS_OK)
+                                    ogs_error("[UE:%d] Cannot delete AUSF "
+                                            "authentication context [%d]", amf_ue->id, r);
                             } else if (PCF_AM_POLICY_ASSOCIATED(amf_ue)) {
                                 r = amf_ue_sbi_discover_and_send(
                                         OpenAPI_service_name_npcf_am_policy_control,
                                         NULL,
                                         amf_npcf_am_policy_control_build_delete,
                                         amf_ue, state, NULL);
-                                ogs_expect(r == OGS_OK);
-                                ogs_assert(r != OGS_ERROR);
+                                if (r != OGS_OK)
+                                    ogs_error("[UE:%d] Cannot delete PCF "
+                                            "AM policy association [%d]", amf_ue->id, r);
                             } else {
                                 r = nas_5gs_send_de_registration_accept(amf_ue);
                                 ogs_expect(r == OGS_OK);
@@ -653,15 +663,19 @@ void gmm_state_de_registered(ogs_fsm_t *s, amf_event_t *e)
                                         OpenAPI_service_name_nausf_auth, NULL,
                                         amf_nausf_auth_build_authenticate_delete,
                                         amf_ue, state, NULL);
-                                ogs_expect(r == OGS_OK);
-                                ogs_assert(r != OGS_ERROR);
+                                if (r != OGS_OK)
+                                    ogs_error("[UE:%d] Cannot delete AUSF "
+                                            "authentication context [%d]", amf_ue->id, r);
                             } else {
                                 memset(&param, 0, sizeof(param));
                                 param.ue_location = true;
                                 param.ue_timezone = true;
 
-                                amf_sbi_send_release_all_sessions(
+                                r = amf_sbi_send_release_all_sessions(
                                         NULL, amf_ue, state, &param);
+                                if (r != OGS_OK)
+                                    ogs_error("[UE:%d] Cannot send all SM context releases [%d]",
+                                            amf_ue->id, r);
 
                                 if (!AMF_SESSION_RELEASE_PENDING(amf_ue) &&
                                     amf_sess_xact_count(amf_ue) == xact_count) {
@@ -672,8 +686,9 @@ void gmm_state_de_registered(ogs_fsm_t *s, amf_event_t *e)
                                                 NULL,
                                                 amf_npcf_am_policy_control_build_delete,
                                                 amf_ue, state, NULL);
-                                        ogs_expect(r == OGS_OK);
-                                        ogs_assert(r != OGS_ERROR);
+                                        if (r != OGS_OK)
+                                            ogs_error("[UE:%d] Cannot delete PCF "
+                                                    "AM policy association [%d]", amf_ue->id, r);
                                     }
                                 }
                             }
@@ -855,9 +870,12 @@ void gmm_state_de_registered(ogs_fsm_t *s, amf_event_t *e)
                     param.ue_location = true;
                     param.ue_timezone = true;
 
-                    amf_sbi_send_release_all_sessions(
+                    r = amf_sbi_send_release_all_sessions(
                             ran_ue_find_by_id(amf_ue->ran_ue_id), amf_ue,
                             AMF_RELEASE_SM_CONTEXT_NO_STATE, &param);
+                    if (r != OGS_OK)
+                        ogs_error("[UE:%d] Cannot send all SM context releases [%d]",
+                                amf_ue->id, r);
 
                     if (!AMF_SESSION_RELEASE_PENDING(amf_ue) &&
                         amf_sess_xact_count(amf_ue) == xact_count) {
@@ -865,8 +883,11 @@ void gmm_state_de_registered(ogs_fsm_t *s, amf_event_t *e)
                                 OpenAPI_service_name_nausf_auth, NULL,
                                 amf_nausf_auth_build_authenticate,
                                 amf_ue, 0, NULL);
-                        ogs_expect(r == OGS_OK);
-                        ogs_assert(r != OGS_ERROR);
+                        if (r != OGS_OK) {
+                            ogs_error("[UE:%d] Cannot request authentication from AUSF [%d]",
+                                    amf_ue->id, r);
+                            break;
+                        }
                     }
 
                     OGS_FSM_TRAN(s, &gmm_state_authentication);
@@ -1094,15 +1115,17 @@ void gmm_state_registered(ogs_fsm_t *s, amf_event_t *e)
                         OpenAPI_service_name_nudm_sdm, NULL,
                         amf_nudm_sdm_build_subscription_delete,
                         amf_ue, state, NULL);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
+                if (r != OGS_OK)
+                    ogs_error("[UE:%d] Cannot unsubscribe from UDM SDM [%d]",
+                            amf_ue->id, r);
             } else if (PCF_AM_POLICY_ASSOCIATED(amf_ue)) {
                 r = amf_ue_sbi_discover_and_send(
                     OpenAPI_service_name_npcf_am_policy_control, NULL,
                     amf_npcf_am_policy_control_build_delete,
                     amf_ue, state, NULL);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
+                if (r != OGS_OK)
+                    ogs_error("[UE:%d] Cannot delete PCF AM policy association [%d]",
+                            amf_ue->id, r);
             }
             break;
 
@@ -1208,8 +1231,9 @@ void gmm_state_registered(ogs_fsm_t *s, amf_event_t *e)
                                     NULL,
                                     amf_npcf_am_policy_control_build_delete,
                                     amf_ue, state, NULL);
-                            ogs_expect(r == OGS_OK);
-                            ogs_assert(r != OGS_ERROR);
+                            if (r != OGS_OK)
+                                ogs_error("[UE:%d] Cannot delete PCF AM policy association [%d]",
+                                        amf_ue->id, r);
                         } else {
                             r = nas_5gs_send_de_registration_accept(amf_ue);
                             ogs_expect(r == OGS_OK);
@@ -1225,8 +1249,11 @@ void gmm_state_registered(ogs_fsm_t *s, amf_event_t *e)
                         param.ue_location = true;
                         param.ue_timezone = true;
 
-                        amf_sbi_send_release_all_sessions(
+                        r = amf_sbi_send_release_all_sessions(
                                 NULL, amf_ue, state, &param);
+                        if (r != OGS_OK)
+                            ogs_error("[UE:%d] Cannot send all SM context releases [%d]",
+                                    amf_ue->id, r);
 
                         if (!AMF_SESSION_RELEASE_PENDING(amf_ue) &&
                             amf_sess_xact_count(amf_ue) == xact_count) {
@@ -1237,8 +1264,9 @@ void gmm_state_registered(ogs_fsm_t *s, amf_event_t *e)
                                         NULL,
                                         amf_npcf_am_policy_control_build_delete,
                                         amf_ue, state, NULL);
-                                ogs_expect(r == OGS_OK);
-                                ogs_assert(r != OGS_ERROR);
+                                if (r != OGS_OK)
+                                    ogs_error("[UE:%d] Cannot delete PCF "
+                                            "AM policy association [%d]", amf_ue->id, r);
                             }
                         }
                     }
@@ -1338,8 +1366,9 @@ void gmm_state_registered(ogs_fsm_t *s, amf_event_t *e)
                                 OpenAPI_service_name_nudm_uecm, NULL,
                                 amf_nudm_uecm_build_registration_delete,
                                 amf_ue, state, NULL);
-                        ogs_expect(r == OGS_OK);
-                        ogs_assert(r != OGS_ERROR);
+                        if (r != OGS_OK)
+                            ogs_error("[UE:%d] Cannot deregister UE from UDM [%d]",
+                                    amf_ue->id, r);
                     } else if (state == AMF_UE_INITIATED_DE_REGISTERED) {
 /*
  * Issues: #4209
@@ -1443,16 +1472,20 @@ void gmm_state_registered(ogs_fsm_t *s, amf_event_t *e)
                                         NULL,
                                         amf_nausf_auth_build_authenticate_delete,
                                         amf_ue, state, NULL);
-                                ogs_expect(r == OGS_OK);
-                                ogs_assert(r != OGS_ERROR);
+                                if (r != OGS_OK)
+                                    ogs_error("[UE:%d] Cannot delete AUSF "
+                                            "authentication context [%d]", amf_ue->id, r);
 
                             } else {
                                 memset(&param, 0, sizeof(param));
                                 param.ue_location = true;
                                 param.ue_timezone = true;
 
-                                amf_sbi_send_release_all_sessions(
+                                r = amf_sbi_send_release_all_sessions(
                                         NULL, amf_ue, state, &param);
+                                if (r != OGS_OK)
+                                    ogs_error("[UE:%d] Cannot send all SM context releases [%d]",
+                                            amf_ue->id, r);
 
                                 if (!AMF_SESSION_RELEASE_PENDING(amf_ue) &&
                                     amf_sess_xact_count(amf_ue) == xact_count) {
@@ -1463,8 +1496,9 @@ void gmm_state_registered(ogs_fsm_t *s, amf_event_t *e)
                                                 NULL,
                                                 amf_npcf_am_policy_control_build_delete,
                                                 amf_ue, state, NULL);
-                                        ogs_expect(r == OGS_OK);
-                                        ogs_assert(r != OGS_ERROR);
+                                        if (r != OGS_OK)
+                                            ogs_error("[UE:%d] Cannot delete PCF "
+                                                    "AM policy association [%d]", amf_ue->id, r);
                                     }
                                 }
                             }
@@ -1642,9 +1676,12 @@ void gmm_state_registered(ogs_fsm_t *s, amf_event_t *e)
                     param.ue_location = true;
                     param.ue_timezone = true;
 
-                    amf_sbi_send_release_all_sessions(
+                    r = amf_sbi_send_release_all_sessions(
                             ran_ue_find_by_id(amf_ue->ran_ue_id), amf_ue,
                             AMF_RELEASE_SM_CONTEXT_NO_STATE, &param);
+                    if (r != OGS_OK)
+                        ogs_error("[UE:%d] Cannot send all SM context releases [%d]",
+                                amf_ue->id, r);
 
                     if (!AMF_SESSION_RELEASE_PENDING(amf_ue) &&
                         amf_sess_xact_count(amf_ue) == xact_count) {
@@ -1652,8 +1689,11 @@ void gmm_state_registered(ogs_fsm_t *s, amf_event_t *e)
                                 OpenAPI_service_name_nausf_auth, NULL,
                                 amf_nausf_auth_build_authenticate,
                                 amf_ue, 0, NULL);
-                        ogs_expect(r == OGS_OK);
-                        ogs_assert(r != OGS_ERROR);
+                        if (r != OGS_OK) {
+                            ogs_error("[UE:%d] Cannot request authentication from AUSF [%d]",
+                                    amf_ue->id, r);
+                            break;
+                        }
                     }
 
                     OGS_FSM_TRAN(s, &gmm_state_authentication);
@@ -1818,8 +1858,9 @@ static void common_register_state(ogs_fsm_t *s, amf_event_t *e,
                         OpenAPI_service_name_namf_comm, discovery_option,
                         amf_namf_comm_build_ue_context_transfer,
                         amf_ue, state, nas_message);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
+                if (r != OGS_OK)
+                    ogs_error("[UE:%d] Cannot request UE context from old AMF [%d]",
+                            amf_ue->id, r);
                 break;
             }
 
@@ -1872,8 +1913,11 @@ static void common_register_state(ogs_fsm_t *s, amf_event_t *e,
                                 OpenAPI_service_name_nudm_uecm, NULL,
                                 amf_nudm_uecm_build_registration,
                                 amf_ue, 0, NULL);
-                        ogs_expect(r == OGS_OK);
-                        ogs_assert(r != OGS_ERROR);
+                        if (r != OGS_OK) {
+                            ogs_error("[UE:%d] Cannot register UE with UDM [%d]",
+                                    amf_ue->id, r);
+                            break;
+                        }
                         OGS_FSM_TRAN(s, &gmm_state_initial_context_setup);
                         break;
                     } else if (!PCF_AM_POLICY_ASSOCIATED(amf_ue)) {
@@ -1882,16 +1926,20 @@ static void common_register_state(ogs_fsm_t *s, amf_event_t *e,
                                 NULL,
                                 amf_npcf_am_policy_control_build_create,
                                 amf_ue, 0, NULL);
-                        ogs_expect(r == OGS_OK);
-                        ogs_assert(r != OGS_ERROR);
+                        if (r != OGS_OK) {
+                            ogs_error("[UE:%d] Cannot create PCF AM policy association [%d]",
+                                    amf_ue->id, r);
+                            break;
+                        }
                         OGS_FSM_TRAN(s, &gmm_state_initial_context_setup);
                         break;
                     }
 
                     CLEAR_AMF_UE_TIMER(amf_ue->t3550);
                     r = nas_5gs_send_registration_accept(amf_ue);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
+                    if (r != OGS_OK)
+                        ogs_error("[%s] Cannot send Registration Accept",
+                                amf_ue->supi);
                 }
 
                 if (amf_ue->next.m_tmsi)
@@ -1900,14 +1948,17 @@ static void common_register_state(ogs_fsm_t *s, amf_event_t *e,
                     OGS_FSM_TRAN(s, &gmm_state_registered);
 
             } else {
-                amf_ue->registration_session_release_after_authentication = true;
                 r = amf_ue_sbi_discover_and_send(
                         OpenAPI_service_name_nausf_auth, NULL,
                         amf_nausf_auth_build_authenticate,
                         amf_ue, 0, NULL);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
+                if (r != OGS_OK) {
+                    ogs_error("[UE:%d] Cannot request authentication from AUSF [%d]",
+                            amf_ue->id, r);
+                    break;
+                }
 
+                amf_ue->registration_session_release_after_authentication = true;
                 OGS_FSM_TRAN(s, &gmm_state_authentication);
             }
             break;
@@ -2058,8 +2109,11 @@ static void common_register_state(ogs_fsm_t *s, amf_event_t *e,
              * AMF_SESSION_RELEASE_PENDING() covers already pending releases.
              */
             xact_count = amf_sess_xact_count(amf_ue);
-            amf_sbi_send_release_all_sessions(
+            r = amf_sbi_send_release_all_sessions(
                     ran_ue, amf_ue, AMF_RELEASE_SM_CONTEXT_NO_STATE, &param);
+            if (r != OGS_OK)
+                ogs_error("[UE:%d] Cannot send all SM context releases [%d]",
+                        amf_ue->id, r);
 
             if (!AMF_SESSION_RELEASE_PENDING(amf_ue) &&
                 amf_sess_xact_count(amf_ue) == xact_count) {
@@ -2067,8 +2121,11 @@ static void common_register_state(ogs_fsm_t *s, amf_event_t *e,
                         OpenAPI_service_name_nausf_auth, NULL,
                         amf_nausf_auth_build_authenticate,
                         amf_ue, 0, NULL);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
+                if (r != OGS_OK) {
+                    ogs_error("[UE:%d] Cannot request authentication from AUSF [%d]",
+                            amf_ue->id, r);
+                    break;
+                }
             }
 
             /*
@@ -2216,7 +2273,10 @@ static void finish_authentication_failure(ogs_fsm_t *s, amf_ue_t *amf_ue,
                     amf_ue->confirmation_for_5g_aka.auts : NULL);
         if (r == OGS_OK)
             return;
-        /* Discovery already sent the NAS error for the new POST. */
+        ogs_error("[UE:%d] Cannot request authentication from AUSF [%d]",
+                amf_ue->id, r);
+
+        /* The SBI sender already attempted the NAS reject for the new POST. */
     } else {
         r = nas_5gs_send_authentication_reject(amf_ue);
         ogs_expect(r == OGS_OK);
@@ -2237,8 +2297,11 @@ static void report_authentication_failure(ogs_fsm_t *s, amf_ue_t *amf_ue,
             amf_ue, state, NULL);
     /* The request owns its URI. The AUSF may now release this resource. */
     CLEAR_5G_AKA_PENDING(amf_ue);
-    if (r != OGS_OK)
+    if (r != OGS_OK) {
+        ogs_error("[UE:%d] Cannot report authentication failure to AUSF [%d]",
+                amf_ue->id, r);
         finish_authentication_failure(s, amf_ue, state);
+    }
 }
 
 void gmm_state_authentication(ogs_fsm_t *s, amf_event_t *e)
@@ -2332,8 +2395,11 @@ void gmm_state_authentication(ogs_fsm_t *s, amf_event_t *e)
                     OpenAPI_service_name_nausf_auth, NULL,
                     amf_nausf_auth_build_authenticate_confirmation,
                     amf_ue, 0, amf_ue->xres_star);
-            if (r != OGS_OK)
+            if (r != OGS_OK) {
+                ogs_error("[UE:%d] Cannot send authentication confirmation to AUSF [%d]",
+                        amf_ue->id, r);
                 AMF_RESTORE_CONTEXT_ON_FAILURE(amf_ue, s);
+            }
             break;
 
         case OGS_NAS_5GS_AUTHENTICATION_FAILURE:
@@ -2441,8 +2507,9 @@ void gmm_state_authentication(ogs_fsm_t *s, amf_event_t *e)
             r = amf_ue_sbi_discover_and_send(
                     OpenAPI_service_name_nausf_auth, NULL,
                     amf_nausf_auth_build_authenticate, amf_ue, 0, NULL);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
+            if (r != OGS_OK)
+                ogs_error("[UE:%d] Cannot request authentication from AUSF [%d]",
+                        amf_ue->id, r);
             break;
 
         case OGS_NAS_5GS_5GMM_STATUS:
@@ -2801,16 +2868,16 @@ void gmm_state_authentication(ogs_fsm_t *s, amf_event_t *e)
 static void gmm_continue_registration(ogs_fsm_t *s, amf_ue_t *amf_ue)
 {
     int r;
+    bool registration;
     ran_ue_t *ran_ue = NULL;
     amf_nsmf_pdusession_sm_context_param_t param;
 
     ogs_assert(s);
     ogs_assert(amf_ue);
 
-    if (amf_ue->nas.message_type == OGS_NAS_5GS_REGISTRATION_REQUEST) {
-        OGS_FSM_TRAN(s, &gmm_state_initial_context_setup);
+    registration = amf_ue->nas.message_type == OGS_NAS_5GS_REGISTRATION_REQUEST;
+    if (registration) {
         if (amf_ue->registration_session_release_after_authentication) {
-            amf_ue->registration_session_release_after_authentication = false;
             ran_ue = ran_ue_find_by_id(amf_ue->ran_ue_id);
             ogs_assert(ran_ue);
 
@@ -2818,16 +2885,26 @@ static void gmm_continue_registration(ogs_fsm_t *s, amf_ue_t *amf_ue)
             param.ue_location = true;
             param.ue_timezone = true;
             amf_ue->registration_session_release_pending = true;
-            amf_sbi_send_release_all_sessions(ran_ue, amf_ue,
+            r = amf_sbi_send_release_all_sessions(ran_ue, amf_ue,
                     AMF_RELEASE_SM_CONTEXT_AUTHENTICATED_REGISTRATION, &param);
-            if (!AMF_SESSION_SYNC_DONE(amf_ue,
-                        AMF_RELEASE_SM_CONTEXT_AUTHENTICATED_REGISTRATION))
+            if (r != OGS_OK) {
+                ogs_error("[%s] Cannot continue registration: "
+                        "failed to send all SM context releases [%d]",
+                        amf_ue->supi, r);
+                /* Other release requests may already be in flight. Their
+                 * replies clean up those sessions but cannot resume registration. */
+                amf_ue->registration_session_release_pending = false;
                 return;
+            }
+            amf_ue->registration_session_release_after_authentication = false;
+            if (!AMF_SESSION_SYNC_DONE(amf_ue,
+                        AMF_RELEASE_SM_CONTEXT_AUTHENTICATED_REGISTRATION)) {
+                OGS_FSM_TRAN(s, &gmm_state_initial_context_setup);
+                return;
+            }
             amf_ue->registration_session_release_pending = false;
         }
-    } else if (amf_ue->nas.message_type == OGS_NAS_5GS_SERVICE_REQUEST) {
-        OGS_FSM_TRAN(s, &gmm_state_registered);
-    } else {
+    } else if (amf_ue->nas.message_type != OGS_NAS_5GS_SERVICE_REQUEST) {
         ogs_fatal("Invalid OGS_NAS_5GS[%d]", amf_ue->nas.message_type);
         ogs_assert_if_reached();
     }
@@ -2835,8 +2912,16 @@ static void gmm_continue_registration(ogs_fsm_t *s, amf_ue_t *amf_ue)
     r = amf_ue_sbi_discover_and_send(
             OpenAPI_service_name_nudm_uecm, NULL,
             amf_nudm_uecm_build_registration, amf_ue, 0, NULL);
-    ogs_expect(r == OGS_OK);
-    ogs_assert(r != OGS_ERROR);
+    if (r != OGS_OK) {
+        ogs_error("[UE:%d] Cannot register UE with UDM [%d]",
+                amf_ue->id, r);
+        return;
+    }
+
+    if (registration)
+        OGS_FSM_TRAN(s, &gmm_state_initial_context_setup);
+    else
+        OGS_FSM_TRAN(s, &gmm_state_registered);
 }
 
 static void gmm_complete_equipment_identity_check(
@@ -3074,8 +3159,11 @@ void gmm_state_security_mode(ogs_fsm_t *s, amf_event_t *e)
                         amf_namf_comm_build_registration_status_update,
                         amf_ue, state,
                         (void *)OpenAPI_ue_context_transfer_status_TRANSFERRED);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
+                if (r != OGS_OK) {
+                    ogs_error("[UE:%d] Cannot confirm UE context transfer to old AMF [%d]",
+                            amf_ue->id, r);
+                    break;
+                }
 
                 amf_ue->amf_ue_context_transfer_state =
                     REGISTRATION_STATUS_UPDATE_NEW_AMF_STATE;
@@ -3114,8 +3202,11 @@ void gmm_state_security_mode(ogs_fsm_t *s, amf_event_t *e)
             r = amf_ue_sbi_discover_and_send(
                     OpenAPI_service_name_nausf_auth, NULL,
                     amf_nausf_auth_build_authenticate, amf_ue, 0, NULL);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
+            if (r != OGS_OK) {
+                ogs_error("[UE:%d] Cannot request authentication from AUSF [%d]",
+                        amf_ue->id, r);
+                break;
+            }
 
             OGS_FSM_TRAN(s, &gmm_state_authentication);
             break;
@@ -3287,7 +3378,7 @@ void gmm_state_security_mode(ogs_fsm_t *s, amf_event_t *e)
                 CASE(OGS_SBI_HTTP_METHOD_PATCH)
                     /* Purge from a deregistration that the new
                      * registration has overtaken */
-                    ogs_error("[%s] Ignore SBI message", amf_ue->supi);
+                    ogs_warn("[%s] Ignore SBI message", amf_ue->supi);
                     break;
                 DEFAULT
                     ogs_error("[%s] Invalid HTTP method [%s]",
@@ -3487,14 +3578,15 @@ void gmm_state_initial_context_setup(ogs_fsm_t *s, amf_event_t *e)
                             OpenAPI_service_name_nudm_sdm, NULL,
                             amf_nudm_sdm_build_get_datasets,
                             amf_ue, state, NULL);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
+                    if (r != OGS_OK)
+                        ogs_error("[UE:%d] Cannot request subscription data from UDM [%d]",
+                                amf_ue->id, r);
                     break;
 
                 CASE(OGS_SBI_HTTP_METHOD_PATCH)
                     /* Purge from a deregistration that the new
                      * registration has overtaken */
-                    ogs_error("[%s] Ignore SBI message", amf_ue->supi);
+                    ogs_warn("[%s] Ignore SBI message", amf_ue->supi);
                     break;
 
                 DEFAULT
@@ -3630,8 +3722,13 @@ void gmm_state_initial_context_setup(ogs_fsm_t *s, amf_event_t *e)
                             OGS_NAS_5GS_REGISTRATION_REQUEST);
                     CLEAR_AMF_UE_TIMER(amf_ue->t3550);
                     r = nas_5gs_send_registration_accept(amf_ue);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
+                    if (r != OGS_OK) {
+                        ogs_error("[%s] Cannot send Registration Accept",
+                                amf_ue->supi);
+                        /* Keep pending N2 setup transfers for a T3550 retry
+                         * and skip the transition to registered. */
+                        break;
+                    }
 
                     /* In nsmf-handler.c
                      *
@@ -3861,13 +3958,17 @@ void gmm_state_initial_context_setup(ogs_fsm_t *s, amf_event_t *e)
                 break;
             }
 
-            amf_ue->registration_session_release_after_authentication = true;
             r = amf_ue_sbi_discover_and_send(
                     OpenAPI_service_name_nausf_auth, NULL,
                     amf_nausf_auth_build_authenticate,
                     amf_ue, 0, NULL);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
+            if (r != OGS_OK) {
+                ogs_error("[UE:%d] Cannot request authentication from AUSF [%d]",
+                        amf_ue->id, r);
+                break;
+            }
+
+            amf_ue->registration_session_release_after_authentication = true;
             OGS_FSM_TRAN(s, &gmm_state_authentication);
             break;
 
@@ -3925,6 +4026,10 @@ void gmm_state_initial_context_setup(ogs_fsm_t *s, amf_event_t *e)
                  * abort registration without removing the UE context.
                  */
                 CLEAR_AMF_UE_TIMER(amf_ue->t3550);
+                /* A later Service Request must not reuse setup transfers
+                 * from this aborted registration. */
+                AMF_UE_CLEAR_N2_TRANSFER(
+                        amf_ue, pdu_session_resource_setup_request);
                 OGS_FSM_TRAN(s, &gmm_state_registered);
 
                 ran_ue = ran_ue_find_by_id(amf_ue->ran_ue_id);
@@ -3953,8 +4058,15 @@ void gmm_state_initial_context_setup(ogs_fsm_t *s, amf_event_t *e)
             } else {
                 amf_ue->t3550.retry_count++;
                 r = nas_5gs_send_registration_accept(amf_ue);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
+                if (r != OGS_OK) {
+                    ogs_error("[%s] Cannot retransmit Registration Accept "
+                            "(T3550 attempt %u)", amf_ue->supi,
+                            amf_ue->t3550.retry_count);
+                } else {
+                    /* The retry may have carried pending N2 setup transfers. */
+                    AMF_UE_CLEAR_N2_TRANSFER(
+                            amf_ue, pdu_session_resource_setup_request);
+                }
             }
             break;
         default:
@@ -4063,8 +4175,11 @@ void gmm_state_exception(ogs_fsm_t *s, amf_event_t *e)
                     amf_namf_comm_build_registration_status_update,
                     amf_ue, state,
                     (void *)OpenAPI_ue_context_transfer_status_NOT_TRANSFERRED);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
+            if (r != OGS_OK) {
+                ogs_error("[UE:%d] Cannot report failed UE context transfer to old AMF [%d]",
+                        amf_ue->id, r);
+                break;
+            }
 
             amf_ue->amf_ue_context_transfer_state =
                 REGISTRATION_STATUS_UPDATE_NEW_AMF_STATE;
@@ -4077,9 +4192,12 @@ void gmm_state_exception(ogs_fsm_t *s, amf_event_t *e)
         param.ue_location = true;
         param.ue_timezone = true;
 
-        amf_sbi_send_release_all_sessions(
+        r = amf_sbi_send_release_all_sessions(
                 ran_ue_find_by_id(amf_ue->ran_ue_id), amf_ue,
                 AMF_RELEASE_SM_CONTEXT_NO_STATE, &param);
+        if (r != OGS_OK)
+            ogs_error("[UE:%d] Cannot send all SM context releases [%d]",
+                    amf_ue->id, r);
 
         if (!AMF_SESSION_RELEASE_PENDING(amf_ue) &&
             amf_sess_xact_count(amf_ue) == xact_count) {
@@ -4180,16 +4298,20 @@ void gmm_state_exception(ogs_fsm_t *s, amf_event_t *e)
                                 NULL,
                                 amf_npcf_am_policy_control_build_create,
                                 amf_ue, 0, NULL);
-                        ogs_expect(r == OGS_OK);
-                        ogs_assert(r != OGS_ERROR);
+                        if (r != OGS_OK) {
+                            ogs_error("[UE:%d] Cannot create PCF AM policy association [%d]",
+                                    amf_ue->id, r);
+                            break;
+                        }
                         OGS_FSM_TRAN(s, &gmm_state_initial_context_setup);
                         break;
                     }
 
                     CLEAR_AMF_UE_TIMER(amf_ue->t3550);
                     r = nas_5gs_send_registration_accept(amf_ue);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
+                    if (r != OGS_OK)
+                        ogs_error("[%s] Cannot send Registration Accept",
+                                amf_ue->supi);
                 }
 
                 if (amf_ue->next.m_tmsi)
@@ -4202,9 +4324,12 @@ void gmm_state_exception(ogs_fsm_t *s, amf_event_t *e)
                 param.ue_location = true;
                 param.ue_timezone = true;
 
-                amf_sbi_send_release_all_sessions(
+                r = amf_sbi_send_release_all_sessions(
                         ran_ue, amf_ue,
                         AMF_RELEASE_SM_CONTEXT_NO_STATE, &param);
+                if (r != OGS_OK)
+                    ogs_error("[UE:%d] Cannot send all SM context releases [%d]",
+                            amf_ue->id, r);
 
                 if (!AMF_SESSION_RELEASE_PENDING(amf_ue) &&
                     amf_sess_xact_count(amf_ue) == xact_count) {
@@ -4212,8 +4337,11 @@ void gmm_state_exception(ogs_fsm_t *s, amf_event_t *e)
                             OpenAPI_service_name_nausf_auth, NULL,
                             amf_nausf_auth_build_authenticate,
                             amf_ue, 0, NULL);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
+                    if (r != OGS_OK) {
+                        ogs_error("[UE:%d] Cannot request authentication from AUSF [%d]",
+                                amf_ue->id, r);
+                        break;
+                    }
                 }
 
                 OGS_FSM_TRAN(s, &gmm_state_authentication);
@@ -4492,9 +4620,12 @@ void gmm_state_exception(ogs_fsm_t *s, amf_event_t *e)
                     param.ue_location = true;
                     param.ue_timezone = true;
 
-                    amf_sbi_send_release_all_sessions(
+                    r = amf_sbi_send_release_all_sessions(
                             ran_ue, amf_ue,
                             AMF_RELEASE_SM_CONTEXT_NO_STATE, &param);
+                    if (r != OGS_OK)
+                        ogs_error("[UE:%d] Cannot send all SM context releases [%d]",
+                                amf_ue->id, r);
 
                     if (!AMF_SESSION_RELEASE_PENDING(amf_ue) &&
                         amf_sess_xact_count(amf_ue) == xact_count) {

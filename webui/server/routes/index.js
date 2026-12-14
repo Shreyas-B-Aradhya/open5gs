@@ -10,6 +10,8 @@ const passport = require('passport');
 const JWTstrategy = require('passport-jwt').Strategy;
 const ExtractJWT = require('passport-jwt').ExtractJwt;
 
+const Account = require('../models/account');
+
 passport.use(
   new JWTstrategy(
     {
@@ -18,7 +20,19 @@ passport.use(
     },
     async (token, done) => {
       try {
-        return done(null, token.user);
+        if (!token.user || !token.user._id) {
+          return done(null, false);
+        }
+
+        // A token can outlive an account or a role change. Look up the
+        // current account by ID because another account may reuse the name.
+        const account = await Account.findById(
+          token.user._id, 'username roles').lean();
+        if (!account) {
+          return done(null, false);
+        }
+
+        return done(null, account);
       } catch (error) {
         done(error);
       }

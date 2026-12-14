@@ -448,6 +448,47 @@ reject:
     ogs_assert(r != OGS_ERROR);
 }
 
+/*
+ * TS 36.413 10.6: local release of the UE-associated logical S1-connection
+ * whose eNB UE S1AP ID was reused by the eNB in a first message.
+ *
+ * No S1AP message is sent for the old connection: the eNB has already
+ * reallocated this eNB UE S1AP ID, so a UE CONTEXT RELEASE COMMAND would hit
+ * the new UE. The MME side is released the same way as after
+ * UE CONTEXT RELEASE COMPLETE with S1 normal release: NAS timers are stopped,
+ * the mobile reachable timer is started for a registered UE and the UE goes
+ * to ECM-IDLE. The SGW is told to drop the eNB S1-U F-TEIDs with
+ * Release Access Bearers, so downlink data triggers paging.
+ */
+static void s1ap_local_release_erroneous_enb_ue(enb_ue_t *enb_ue)
+{
+    mme_ue_t *mme_ue = NULL;
+
+    ogs_assert(enb_ue);
+
+    if (enb_ue->source_ue_id != OGS_INVALID_POOL_ID ||
+        enb_ue->target_ue_id != OGS_INVALID_POOL_ID)
+        enb_ue_source_deassociate_target(enb_ue);
+
+    mme_ue = mme_ue_find_by_id(enb_ue->mme_ue_id);
+    if (!mme_ue || mme_ue->enb_ue_id != enb_ue->id) {
+        /* Stale S1 context not (or no longer) serving any MME-UE */
+        enb_ue_remove(enb_ue);
+        return;
+    }
+
+    if (SESSION_CONTEXT_IS_AVAILABLE(mme_ue)) {
+        /* The response handler for this action only clears the eNB S1-U
+         * paths; it does not use the (removed) enb_ue context. */
+        ogs_assert(OGS_OK ==
+            mme_gtp_send_release_access_bearers_request(enb_ue, mme_ue,
+                OGS_GTP_RELEASE_S1_CONTEXT_REMOVE_BY_LO_CONNREFUSED));
+    }
+
+    enb_ue->ue_ctx_rel_action = S1AP_UE_CTX_REL_S1_REMOVE_AND_UNLINK;
+    s1ap_handle_ue_context_release_action(enb_ue);
+}
+
 void s1ap_handle_initial_ue_message(mme_enb_t *enb, ogs_s1ap_message_t *message)
 {
     int i, r;
@@ -541,11 +582,19 @@ void s1ap_handle_initial_ue_message(mme_enb_t *enb, ogs_s1ap_message_t *message)
          * If a subsequent mandatory-IE validation fails below, it must be
          * released before returning; otherwise a malformed InitialUEMessage
          * can exhaust enb_ue_pool. An already-existing enb_ue (the 'else'
-         * branch) is NOT removed, so a legitimate active context is never
-         * torn down by a malformed/duplicated message. */
+         * branch) is handled per TS 36.413 10.6 there and never reaches
+         * the validation below. */
         enb_ue_new = true;
 
-        /* Find MME_UE if S_TMSI included */
+        /*
+         * Issue #5217
+         *
+         * The S1AP S-TMSI is only a lookup hint. Leave the serving S1
+         * connection in place until NAS decides whether to reuse the UE context.
+         *
+         * SERVICE REQUEST has no identity of its own, so NAS uses this hint
+         * to find the UE whose keys check the short MAC.
+         */
         if (S_TMSI) {
             served_gummei_t *served_gummei = &mme_self()->served_gummei[0];
             ogs_nas_eps_guti_t nas_guti;
@@ -610,6 +659,36 @@ void s1ap_handle_initial_ue_message(mme_enb_t *enb, ogs_s1ap_message_t *message)
                 mme_ue->current.guti.m_tmsi,
                 MME_UE_HAVE_IMSI(mme_ue) ? mme_ue->imsi_bcd : "Unknown");
         }
+
+        /*
+         * TS 36.413 10.6 Handling of AP ID:
+         * If a node receives a first message that includes a remote AP ID
+         * which is erroneous e.g. an AP ID which has been stored previously
+         * for another UE-associated logical connection for the same peer
+         * node, the receiving node shall initiate an Error Indication
+         * procedure with inclusion of only the previously received AP ID
+         * from the peer node and an appropriate cause value. In this case,
+         * both nodes shall initiate a local release of any established
+         * UE-associated logical connection (for the same S1 interface)
+         * having these AP IDs as local or remote identifier.
+         *
+         * INITIAL UE MESSAGE is always a first message. Reusing the stored
+         * connection here would run the NAS PDU of a possibly different UE
+         * against the old UE's EMM/security context (seen in the field as
+         * NAS MAC failures followed by Authentication Reject on the old
+         * UE's IMSI), so the message is not processed.
+         */
+        ogs_warn("ENB_UE_S1AP_ID[%d] already in use by MME_UE_S1AP_ID[%d]: "
+                "Error Indication and local release (TS 36.413 10.6)",
+                (int)*ENB_UE_S1AP_ID, enb_ue->mme_ue_s1ap_id);
+        r = s1ap_send_error_indication(enb, NULL, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unknown_enb_ue_s1ap_id);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+
+        s1ap_local_release_erroneous_enb_ue(enb_ue);
+        return;
     }
 
     if (!NAS_PDU) {
@@ -707,46 +786,6 @@ void s1ap_handle_initial_ue_message(mme_enb_t *enb, ogs_s1ap_message_t *message)
         return;
     }
 
-    if (mme_ue_from_stmsi) {
-        if (mme_ue_from_stmsi->attach_session_delete_pending) {
-            /* Keep the authenticated Attach's serving S1 association. */
-            if (enb_ue_new) {
-                r = s1ap_send_ue_context_release_command(enb_ue,
-                        S1AP_Cause_PR_nas, S1AP_CauseNas_normal_release,
-                        S1AP_UE_CTX_REL_S1_CONTEXT_REMOVE, 0);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
-            }
-            return;
-        }
-        /* If NAS(mme_ue_t) has already been associated with
-         * older S1(enb_ue_t) context */
-        if (ECM_CONNECTED(mme_ue_from_stmsi)) {
-/*
- * Issue #2786
- *
- * In cases where the UE sends an Integrity Un-Protected Attach
- * Request or Service Request, there is an issue of sending
- * a UEContextReleaseCommand for the OLD ENB Context.
- *
- * For example, if the UE switchs off and power-on after
- * the first connection, the EPC sends a UEContextReleaseCommand.
- *
- * However, since there is no ENB context for this on the eNB,
- * the eNB does not send a UEContextReleaseComplete,
- * so the deletion of the ENB Context does not function properly.
- *
- * To solve this problem, the EPC has been modified to implicitly
- * delete the ENB Context instead of sending a UEContextReleaseCommand.
- */
-            HOLDING_S1_CONTEXT(mme_ue_from_stmsi);
-        }
-
-        enb_ue_associate_mme_ue(enb_ue, mme_ue_from_stmsi);
-        ogs_debug("Mobile Reachable timer stopped for IMSI[%s]",
-                mme_ue_from_stmsi->imsi_bcd);
-        CLEAR_MME_UE_TIMER(mme_ue_from_stmsi->t_mobile_reachable);
-    }
     memcpy(&enb_ue->saved.e_cgi.plmn_id, pLMNidentity->buf,
             sizeof(enb_ue->saved.e_cgi.plmn_id));
     memcpy(&enb_ue->saved.e_cgi.cell_id, cell_ID->buf,
@@ -758,7 +797,8 @@ void s1ap_handle_initial_ue_message(mme_enb_t *enb, ogs_s1ap_message_t *message)
         enb_ue->saved.tai.tac, enb_ue->saved.e_cgi.cell_id);
 
     if (s1ap_send_to_nas(enb_ue,
-                S1AP_ProcedureCode_id_initialUEMessage, NAS_PDU) != OGS_OK) {
+                S1AP_ProcedureCode_id_initialUEMessage, NAS_PDU,
+                mme_ue_from_stmsi) != OGS_OK) {
         if (enb_ue_new) enb_ue_remove(enb_ue);
     }
 }
@@ -1001,7 +1041,8 @@ void s1ap_handle_uplink_nas_transport(
     mme_ue->ue_location_timestamp = ogs_time_now();
 
     ogs_expect(OGS_OK == s1ap_send_to_nas(
-                enb_ue, S1AP_ProcedureCode_id_uplinkNASTransport, NAS_PDU));
+                enb_ue, S1AP_ProcedureCode_id_uplinkNASTransport, NAS_PDU,
+                NULL));
 }
 
 void s1ap_handle_ue_capability_info_indication(
@@ -1930,6 +1971,258 @@ void s1ap_handle_e_rab_setup_response(
 
                 mme_bearer_remove(bearer);
             }
+        }
+    }
+
+    if (CriticalityDiagnostics) {
+        ogs_debug("CriticalityDiagnostics");
+        S1AP_ProcedureCode_t *procedureCode =
+            CriticalityDiagnostics->procedureCode;
+        S1AP_TriggeringMessage_t *triggeringMessage =
+            CriticalityDiagnostics->triggeringMessage;
+        S1AP_Criticality_t *procedureCriticality =
+            CriticalityDiagnostics->procedureCriticality;
+        if (procedureCode)
+            ogs_debug("procedureCode: %lld", (long long)*procedureCode);
+        if (triggeringMessage)
+            ogs_debug("triggeringMessage: %lld", (long long)*triggeringMessage);
+        if (procedureCriticality)
+            ogs_debug("procedureCriticality: %lld",
+                    (long long)*procedureCriticality);
+    }
+}
+
+/* TS 36.413 8.2.2.2: a failed E-RAB's NAS PDU is not sent to the UE. */
+static bool handle_e_rab_modify_result(enb_ue_t *enb_ue, mme_ue_t *mme_ue,
+        long e_rab_id, uint8_t cause_value)
+{
+    int r;
+    mme_bearer_t *bearer = NULL;
+    ogs_gtp_xact_t *xact = NULL;
+    ogs_pool_id_t xact_id = OGS_INVALID_POOL_ID;
+
+    if (e_rab_id >= MIN_EPS_BEARER_ID && e_rab_id <= MAX_EPS_BEARER_ID) {
+        mme_e_rab_modify_t *modify = &enb_ue->e_rab_modify[e_rab_id];
+
+        bearer = mme_bearer_find_by_ue_ebi(mme_ue, e_rab_id);
+        if (modify->pending) {
+            modify->pending--;
+            xact_id = modify->xact_id;
+            modify->xact_id = OGS_INVALID_POOL_ID;
+        } else if (bearer) {
+            ogs_warn("No E-RABModifyRequest to answer [EBI:%ld]", e_rab_id);
+            return true;
+        }
+    }
+    if (!bearer) {
+        ogs_error("No Bearer [%ld]", e_rab_id);
+        r = s1ap_send_error_indication2(mme_ue, S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unknown_E_RAB_ID);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return false;
+    }
+
+    /* A successful radio update still needs the UE's NAS Accept. */
+    if (cause_value == OGS_GTP2_CAUSE_REQUEST_ACCEPTED)
+        return true;
+    if (xact_id == OGS_INVALID_POOL_ID) {
+        ogs_warn("Cannot match overlapping E-RAB Modify requests [EBI:%ld]",
+                e_rab_id);
+        return true;
+    }
+
+    /* NAS or a timeout may already have removed this specific update. */
+    ogs_list_for_each_entry(&bearer->update.xact_list, xact, to_update_node) {
+        if (xact->id == xact_id) {
+            ogs_warn("Update bearer request failed [EBI:%ld]", e_rab_id);
+            r = mme_gtp_send_update_bearer_response(bearer, xact, cause_value);
+            ogs_expect(r == OGS_OK);
+            return true;
+        }
+    }
+    ogs_warn("Update Bearer transaction [%d] is no longer pending [EBI:%ld]",
+            xact_id, e_rab_id);
+    return true;
+}
+
+/* 3GPP TS 36.413  8.2.2.2  */
+void s1ap_handle_e_rab_modify_response(
+        mme_enb_t *enb, ogs_s1ap_message_t *message)
+{
+    int i, r;
+    char buf[OGS_ADDRSTRLEN];
+
+    S1AP_SuccessfulOutcome_t *successfulOutcome = NULL;
+    S1AP_E_RABModifyResponse_t *E_RABModifyResponse = NULL;
+
+    S1AP_E_RABModifyResponseIEs_t *ie = NULL;
+    S1AP_MME_UE_S1AP_ID_t *MME_UE_S1AP_ID = NULL;
+    S1AP_ENB_UE_S1AP_ID_t *ENB_UE_S1AP_ID = NULL;
+    S1AP_E_RABModifyListBearerModRes_t *E_RABModifyListBearerModRes = NULL;
+    S1AP_E_RABList_t *E_RABFailedToModifyList = NULL;
+    S1AP_CriticalityDiagnostics_t *CriticalityDiagnostics = NULL;
+
+    enb_ue_t *enb_ue = NULL;
+    mme_ue_t *mme_ue = NULL;
+
+    ogs_assert(enb);
+    ogs_assert(enb->sctp.sock);
+
+    ogs_assert(message);
+    successfulOutcome = message->choice.successfulOutcome;
+    ogs_assert(successfulOutcome);
+    E_RABModifyResponse = successfulOutcome->value.choice.E_RABModifyResponse;
+    ogs_assert(E_RABModifyResponse);
+
+    ogs_debug("E-RABModifyResponse");
+
+    for (i = 0; i < OGS_ASN_LIST_COUNT(E_RABModifyResponse->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(E_RABModifyResponse->protocolIEs, i);
+        switch (ie->id) {
+        case S1AP_ProtocolIE_ID_id_MME_UE_S1AP_ID:
+            MME_UE_S1AP_ID = ie->value.choice.MME_UE_S1AP_ID;
+            break;
+        case S1AP_ProtocolIE_ID_id_eNB_UE_S1AP_ID:
+            ENB_UE_S1AP_ID = ie->value.choice.ENB_UE_S1AP_ID;
+            break;
+        case S1AP_ProtocolIE_ID_id_E_RABModifyListBearerModRes:
+            E_RABModifyListBearerModRes =
+                ie->value.choice.E_RABModifyListBearerModRes;
+            break;
+        case S1AP_ProtocolIE_ID_id_E_RABFailedToModifyList:
+            E_RABFailedToModifyList =
+                ie->value.choice.E_RABList;
+            break;
+        case S1AP_ProtocolIE_ID_id_CriticalityDiagnostics:
+            CriticalityDiagnostics =
+                ie->value.choice.CriticalityDiagnostics;
+            break;
+        default:
+            break;
+        }
+    }
+
+    ogs_debug("    IP[%s] ENB_ID[%d]",
+            OGS_ADDR(enb->sctp.addr, buf), enb->enb_id);
+
+    enb_ue = s1ap_find_enb_ue_by_message_ue_ids(
+            enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID);
+    if (!enb_ue) {
+        ogs_error("%s: Failed to find eNB UE by S1AP UE IDs", __func__);
+        return;
+    }
+
+    ogs_debug("    ENB_UE_S1AP_ID[%d] MME_UE_S1AP_ID[%d]",
+        enb_ue->enb_ue_s1ap_id, enb_ue->mme_ue_s1ap_id);
+
+    mme_ue = mme_ue_find_by_id(enb_ue->mme_ue_id);
+    if (!mme_ue) {
+        /*
+         * Stale S1 context - see s1ap_handle_uplink_nas_transport()
+         * for the rationale. Send UEContextReleaseCommand so the eNB
+         * cleans up its end of the stale RAN context.
+         */
+        ogs_error("E-RABModifyResponse on stale S1 context "
+                "[MME_UE_S1AP_ID:%d] - sending UEContextReleaseCommand",
+                enb_ue->mme_ue_s1ap_id);
+        r = s1ap_send_ue_context_release_command(
+                enb_ue, S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unspecified,
+                S1AP_UE_CTX_REL_S1_CONTEXT_REMOVE, 0);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+
+    if (!ENB_UE_IS_SERVING(mme_ue, enb_ue)) {
+        ogs_error("E-RABModifyResponse on non-serving S1 context "
+                "[MME_UE_S1AP_ID:%d] [enb_ue:%d serving:%d rel_action:%d]",
+                enb_ue->mme_ue_s1ap_id,
+                enb_ue->id, mme_ue->enb_ue_id, enb_ue->ue_ctx_rel_action);
+        r = s1ap_send_error_indication1(enb_ue,
+                S1AP_Cause_PR_protocol,
+                S1AP_CauseProtocol_message_not_compatible_with_receiver_state);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+
+    if (E_RABModifyListBearerModRes) {
+        for (i = 0; i < OGS_ASN_LIST_COUNT(E_RABModifyListBearerModRes); i++) {
+            S1AP_E_RABModifyItemBearerModResIEs_t *item = NULL;
+            S1AP_E_RABModifyItemBearerModRes_t *e_rab = NULL;
+
+            item = OGS_ASN_LIST_GET(E_RABModifyListBearerModRes, i);
+            if (!item) {
+                ogs_error("No S1AP_E_RABModifyItemBearerModResIEs_t");
+                r = s1ap_send_error_indication2(mme_ue,
+                        S1AP_Cause_PR_protocol,
+                        S1AP_CauseProtocol_semantic_error);
+                ogs_expect(r == OGS_OK);
+                ogs_assert(r != OGS_ERROR);
+                return;
+            }
+
+            e_rab = item->value.choice.E_RABModifyItemBearerModRes;
+            if (!e_rab) {
+                ogs_error("No E_RABModifyItemBearerModRes");
+                r = s1ap_send_error_indication2(mme_ue,
+                        S1AP_Cause_PR_protocol,
+                        S1AP_CauseProtocol_semantic_error);
+                ogs_expect(r == OGS_OK);
+                ogs_assert(r != OGS_ERROR);
+                return;
+            }
+
+            if (!handle_e_rab_modify_result(enb_ue, mme_ue, e_rab->e_RAB_ID,
+                        OGS_GTP2_CAUSE_REQUEST_ACCEPTED))
+                return;
+        }
+    }
+
+    if (E_RABFailedToModifyList) {
+        ogs_warn("E_RABFailedToModifyList");
+        for (i = 0; i < OGS_ASN_LIST_COUNT(E_RABFailedToModifyList); i++) {
+            S1AP_E_RABItemIEs_t *item = NULL;
+            S1AP_E_RABItem_t *e_rab = NULL;
+
+            item =
+                OGS_ASN_LIST_GET(E_RABFailedToModifyList, i);
+
+            if (!item) {
+                ogs_error("No S1AP_E_RABItemIEs_t");
+                r = s1ap_send_error_indication2(mme_ue,
+                        S1AP_Cause_PR_protocol,
+                        S1AP_CauseProtocol_semantic_error);
+                ogs_expect(r == OGS_OK);
+                ogs_assert(r != OGS_ERROR);
+                return;
+            }
+
+            e_rab = item->value.choice.E_RABItem;
+
+            if (!e_rab) {
+                ogs_error("No E_RABItem");
+                r = s1ap_send_error_indication2(mme_ue,
+                        S1AP_Cause_PR_protocol,
+                        S1AP_CauseProtocol_semantic_error);
+                ogs_expect(r == OGS_OK);
+                ogs_assert(r != OGS_ERROR);
+                return;
+            }
+
+            ogs_warn("RAB_ID: %x", (int)e_rab->e_RAB_ID);
+            if (e_rab->cause) {
+                ogs_warn("    Cause[Group:%d Cause:%d]",
+                    (int)e_rab->cause->present,
+                    (int)e_rab->cause->choice.radioNetwork);
+            } else
+                ogs_error("No Cause");
+
+            if (!handle_e_rab_modify_result(enb_ue, mme_ue, e_rab->e_RAB_ID,
+                        OGS_GTP2_CAUSE_NO_RESOURCES_AVAILABLE))
+                return;
         }
     }
 

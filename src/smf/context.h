@@ -265,6 +265,16 @@ typedef struct smf_bearer_s {
      */
     bool            ei_deactivation;
 
+    /*
+     * Set when the PCC rule of a dedicated bearer is removed while its
+     * Create Bearer Request is still waiting for the response.  The EPS
+     * Bearer ID is not known until then, so the Delete Bearer Request is
+     * sent when the Create Bearer Response is handled.  The bearer no
+     * longer belongs to the rule: if the rule is installed again, it gets
+     * a new bearer.
+     */
+    bool            delete_when_created;
+
     uint32_t        pgw_s5u_teid;   /* PGW-S5U TEID */
     ogs_sockaddr_t  *pgw_s5u_addr;  /* PGW-S5U IPv4 */
     ogs_sockaddr_t  *pgw_s5u_addr6; /* PGW-S5U IPv6 */
@@ -275,6 +285,7 @@ typedef struct smf_bearer_s {
     struct {
         char        *name;          /* EPC: PCC Rule Name */
         char        *id;            /* 5GC: PCC Rule Id */
+        char        *qos_id;        /* 5GC: referenced QoS Data Id */
     } pcc_rule;
     ogs_qos_t       qos;            /* QoS Information */
 
@@ -812,7 +823,7 @@ smf_sess_t *smf_sess_find_by_ipv6(uint32_t *addr6);
 smf_sess_t *smf_sess_find_by_paging_n1n2message_location(
         char *n1n2message_location);
 
-void smf_sess_create_indirect_data_forwarding(smf_sess_t *sess);
+int smf_sess_create_indirect_data_forwarding(smf_sess_t *sess);
 bool smf_sess_have_indirect_data_forwarding(smf_sess_t *sess);
 void smf_sess_delete_indirect_data_forwarding(smf_sess_t *sess);
 

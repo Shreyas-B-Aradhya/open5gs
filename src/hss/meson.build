@@ -65,7 +65,7 @@ hss_sources = files('''
     ../main.c
 '''.split())
 
-executable('open5gs-hssd',
+hss_exe = executable('open5gs-hssd',
     sources : hss_sources,
     c_args : ['-DDEFAULT_CONFIG_FILENAME="@0@/hss.yaml"'.format(open5gs_sysconfdir),'-DENABLE_LICENSE_CHECK'],
     include_directories : [srcinc, incdir_license],

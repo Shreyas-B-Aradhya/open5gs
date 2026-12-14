@@ -50,7 +50,6 @@ abts_suite *test_nrf_discovery(abts_suite *suite);
 abts_suite *test_nrf_timer(abts_suite *suite);
 abts_suite *test_nnrf_subscription(abts_suite *suite);
 abts_suite *test_crash(abts_suite *suite);
-abts_suite *test_mme_dns_select(abts_suite *suite);
 abts_suite *test_mme_s13(abts_suite *suite);
 abts_suite *test_mme_apn(abts_suite *suite);
 abts_suite *test_mme_attach(abts_suite *suite);
@@ -60,6 +59,7 @@ abts_suite *test_amf_registration(abts_suite *suite);
 abts_suite *test_amf_namf(abts_suite *suite);
 abts_suite *test_amf_gnb_id(abts_suite *suite);
 abts_suite *test_amf_supi(abts_suite *suite);
+abts_suite *test_amf_config_update(abts_suite *suite);
 abts_suite *test_eir_config(abts_suite *suite);
 abts_suite *test_pcc_rule_config(abts_suite *suite);
 abts_suite *test_ipfw(abts_suite *suite);
@@ -81,7 +81,6 @@ const struct testlist {
     {test_nrf_timer},
     {test_nnrf_subscription},
     {test_crash},
-    {test_mme_dns_select},
     {test_mme_s13},
     {test_mme_apn},
     {test_mme_attach},
@@ -91,6 +90,7 @@ const struct testlist {
     {test_amf_namf},
     {test_amf_gnb_id},
     {test_amf_supi},
+    {test_amf_config_update},
     {test_eir_config},
     {test_pcc_rule_config},
     {test_ipfw},

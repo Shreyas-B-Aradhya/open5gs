@@ -148,6 +148,8 @@ static void update_authorized_pcc_rule_and_qos(
 
         OpenAPI_list_for_each(SmPolicyDecision->pcc_rules, node) {
             ogs_pcc_rule_t *pcc_rule = NULL;
+            smf_bearer_t *qos_flow = NULL;
+            bool same_qos_decision = false;
 
             if (sess->policy.num_of_pcc_rule >= OGS_MAX_NUM_OF_PCC_RULE) {
                 ogs_error("Too many PccRules [%d:%d]",
@@ -238,9 +240,56 @@ static void update_authorized_pcc_rule_and_qos(
                 continue;
             }
 
+            /*
+             * TS 29.512 4.2.6.2.10 requires binding to the default
+             * flow. Do not install a dedicated flow for this rule.
+             */
+            if (QosData->def_qos_flow_indication) {
+                ogs_error("Default QoS Flow binding not supported [QosId:%s]",
+                        QosId);
+                continue;
+            }
+
+            /*
+             * TS 29.512 4.2.6.2.1 and Table 5.6.2.8-1:
+             * A partial update may omit unchanged 5QI and ARP. Only
+             * reuse them for the same QoS decision. The PCC rule alone
+             * does not identify it, as refQosData may have changed.
+             */
+            qos_flow = smf_qos_flow_find_by_pcc_rule_id(
+                    sess, PccRule->pcc_rule_id);
+            if (qos_flow && qos_flow->pcc_rule.qos_id &&
+                strcmp(qos_flow->pcc_rule.qos_id, QosId) == 0)
+                same_qos_decision = true;
+
+            if (!QosData->arp && !same_qos_decision) {
+                ogs_error("No ARP [QosId:%s]", QosId);
+                continue;
+            }
+            /* TS 38.413 9.3.1.19, Priority Level ARP */
+            if (QosData->arp &&
+                (QosData->arp->priority_level < 1 ||
+                 QosData->arp->priority_level > 15)) {
+                ogs_error("Invalid ARP priority level [%d] [QosId:%s]",
+                        QosData->arp->priority_level, QosId);
+                continue;
+            }
+
+            if (!QosData->is__5qi && !same_qos_decision) {
+                ogs_error("No 5QI [QosId:%s]", QosId);
+                continue;
+            }
+            if (QosData->is__5qi &&
+                (QosData->_5qi < 0 || QosData->_5qi > UINT8_MAX)) {
+                ogs_error("Invalid 5QI [%d] [QosId:%s]", QosData->_5qi, QosId);
+                continue;
+            }
+
             pcc_rule->type = OGS_PCC_RULE_TYPE_INSTALL;
             pcc_rule->id = ogs_strdup(PccRule->pcc_rule_id);
             ogs_assert(pcc_rule->id);
+            pcc_rule->qos_id = ogs_strdup(QosId);
+            ogs_assert(pcc_rule->qos_id);
             pcc_rule->precedence = PccRule->precedence;
 
             if (PccRule->flow_infos) {
@@ -293,9 +342,12 @@ static void update_authorized_pcc_rule_and_qos(
                 }
             }
 
-            pcc_rule->qos.index = QosData->_5qi;
-            pcc_rule->qos.arp.priority_level = QosData->priority_level;
+            if (QosData->is__5qi)
+                pcc_rule->qos.index = QosData->_5qi;
+            else
+                pcc_rule->qos.index = qos_flow->qos.index;
 
+            /* QoS priorityLevel is not the ARP priority level. */
             if (QosData->arp) {
                 pcc_rule->qos.arp.priority_level = QosData->arp->priority_level;
                 if (QosData->arp->preempt_cap ==
@@ -329,6 +381,9 @@ static void update_authorized_pcc_rule_and_qos(
                     pcc_rule->qos.arp.pre_emption_vulnerability =
                         OGS_5GC_PRE_EMPTION_DISABLED;
                 }
+            } else {
+                memcpy(&pcc_rule->qos.arp, &qos_flow->qos.arp,
+                        sizeof(pcc_rule->qos.arp));
             }
 
             if (QosData->maxbr_ul)
@@ -345,7 +400,20 @@ static void update_authorized_pcc_rule_and_qos(
                 pcc_rule->qos.gbr.downlink =
                     ogs_sbi_bitrate_from_string(QosData->gbr_dl);
 
-            if (pcc_rule->qos.mbr.downlink || pcc_rule->qos.mbr.uplink ||
+            if (ogs_qos_index_is_non_gbr(pcc_rule->qos.index)) {
+                /*
+                 * TS 23.501 5.7.2.5: GFBR and MFBR exist for GBR QoS
+                 * Flows only. Do not make up a GBR; keep the MBR of the
+                 * PCC rule.
+                 */
+                pcc_rule->qos.gbr.downlink = 0;
+                pcc_rule->qos.gbr.uplink = 0;
+                if (pcc_rule->qos.mbr.downlink > OGS_MAX_BITRATE_NGAP)
+                    pcc_rule->qos.mbr.downlink = OGS_MAX_BITRATE_NGAP;
+                if (pcc_rule->qos.mbr.uplink > OGS_MAX_BITRATE_NGAP)
+                    pcc_rule->qos.mbr.uplink = OGS_MAX_BITRATE_NGAP;
+            } else if (pcc_rule->qos.mbr.downlink ||
+                pcc_rule->qos.mbr.uplink ||
                 pcc_rule->qos.gbr.downlink || pcc_rule->qos.gbr.uplink) {
                 if (pcc_rule->qos.mbr.downlink == 0 ||
                     pcc_rule->qos.mbr.downlink > OGS_MAX_BITRATE_NGAP)
@@ -716,11 +784,15 @@ bool smf_npcf_smpolicycontrol_handle_create(
 
     /* Set UPF N3 DL Outer-Header-Creation */
     if (sess->remote_dl_ip.ipv4 || sess->remote_dl_ip.ipv6) {
-        ogs_assert(OGS_OK ==
-            ogs_pfcp_ip_to_outer_header_creation(
+        rv = ogs_pfcp_ip_to_outer_header_creation(
                 &sess->remote_dl_ip,
                 &dl_far->outer_header_creation,
-                &dl_far->outer_header_creation_len));
+                &dl_far->outer_header_creation_len);
+        if (rv != OGS_OK) {
+            ogs_error("[%s:%d] Invalid downlink tunnel address",
+                    smf_ue->supi, sess->psi);
+            return false;
+        }
         dl_far->outer_header_creation.teid = sess->remote_dl_teid;
         dl_far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
     }
@@ -731,11 +803,14 @@ bool smf_npcf_smpolicycontrol_handle_create(
         (char *)"permit out 58 from ff02::2/128 to assigned";
     up2cp_pdr->num_of_flow++;
 
-    ogs_assert(OGS_OK ==
-        ogs_pfcp_ip_to_outer_header_creation(
+    rv = ogs_pfcp_ip_to_outer_header_creation(
             &ogs_gtp_self()->gtpu_ip,
             &up2cp_far->outer_header_creation,
-            &up2cp_far->outer_header_creation_len));
+            &up2cp_far->outer_header_creation_len);
+    if (rv != OGS_OK) {
+        ogs_error("[%s:%d] No local GTP-U address", smf_ue->supi, sess->psi);
+        return false;
+    }
     up2cp_far->outer_header_creation.teid = sess->index;
 
     /* Set UPF-N3 TEID & ADDR to the Default UL PDR */

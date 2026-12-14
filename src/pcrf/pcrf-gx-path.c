@@ -65,6 +65,37 @@ static void pcrf_gx_raa_cb(void *data, struct msg **msg);
 static int encode_pcc_rule_definition(
         struct avp *avp, ogs_pcc_rule_t *pcc_rule, int flow_presence);
 
+/*
+ * QCI candidates for an Rx Media-Type, most preferred first, following
+ * the example derivation in TS 29.213 Table 6.3.1. The PCC rule is taken
+ * from the first candidate the subscriber has a rule for. CONTROL keeps
+ * QCI 5, the default bearer used for IMS signalling.
+ * Returns the number of candidates, or 0 for a media type not mapped.
+ */
+#define MAX_NUM_OF_QOS_CANDIDATE 2
+static int qos_candidates_from_media_type(
+        uint32_t media_type, uint8_t *qos_index)
+{
+    switch (media_type) {
+    case OGS_DIAM_RX_MEDIA_TYPE_AUDIO:
+        qos_index[0] = OGS_QOS_INDEX_1;
+        return 1;
+    case OGS_DIAM_RX_MEDIA_TYPE_VIDEO:
+        qos_index[0] = OGS_QOS_INDEX_2;
+        return 1;
+    case OGS_DIAM_RX_MEDIA_TYPE_CONTROL:
+        qos_index[0] = OGS_QOS_INDEX_5;
+        return 1;
+    case OGS_DIAM_RX_MEDIA_TYPE_APPLICATION:
+        /* QCI 1 or 2; 2 when the SSD is unknown (NOTE 6) */
+        qos_index[0] = OGS_QOS_INDEX_2;
+        qos_index[1] = OGS_QOS_INDEX_1;
+        return 2;
+    default:
+        return 0;
+    }
+}
+
 static __inline__ struct sess_state *new_state(os0_t sid)
 {
     struct sess_state *new = NULL;
@@ -283,7 +314,7 @@ static int pcrf_gx_ccr_cb(struct msg **msg, struct avp *avp,
     }
 
     /* Get CC-Request-Type */
-    ret = fd_msg_search_avp(qry, ogs_diam_gx_cc_request_type, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_gx_cc_request_type, &avp);
     if (ret != 0) {
         ogs_error("Failed to search CC-Request-Type AVP");
         error_occurred = 1;
@@ -306,7 +337,7 @@ static int pcrf_gx_ccr_cb(struct msg **msg, struct avp *avp,
     }
 
     /* Get CC-Request-Number */
-    ret = fd_msg_search_avp(qry, ogs_diam_gx_cc_request_number, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_gx_cc_request_number, &avp);
     if (ret != 0) {
         ogs_error("Failed to search CC-Request-Number AVP");
         error_occurred = 1;
@@ -411,7 +442,7 @@ static int pcrf_gx_ccr_cb(struct msg **msg, struct avp *avp,
     }
 
     /* Get Origin-Host */
-    ret = fd_msg_search_avp(qry, ogs_diam_origin_host, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_origin_host, &avp);
     if (ret != 0) {
         ogs_error("Failed to search Origin-Host AVP");
         error_occurred = 1;
@@ -445,7 +476,7 @@ static int pcrf_gx_ccr_cb(struct msg **msg, struct avp *avp,
     }
 
     /* Get Framed-IP-Address */
-    ret = fd_msg_search_avp(qry, ogs_diam_gx_framed_ip_address, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_gx_framed_ip_address, &avp);
     if (ret == 0 && avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
         if (ret == 0 && hdr &&
@@ -469,7 +500,7 @@ static int pcrf_gx_ccr_cb(struct msg **msg, struct avp *avp,
     }
 
     /* Get Framed-IPv6-Prefix */
-    ret = fd_msg_search_avp(qry, ogs_diam_gx_framed_ipv6_prefix, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_gx_framed_ipv6_prefix, &avp);
     if (ret == 0 && avp) {
         ogs_paa_t *paa = NULL;
 
@@ -501,7 +532,7 @@ static int pcrf_gx_ccr_cb(struct msg **msg, struct avp *avp,
     }
 
     /* Get IMSI + APN */
-    ret = fd_msg_search_avp(qry, ogs_diam_subscription_id, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_subscription_id, &avp);
     if (ret != 0) {
         ogs_error("Failed to search Subscription-Id AVP");
         error_occurred = 1;
@@ -584,7 +615,7 @@ static int pcrf_gx_ccr_cb(struct msg **msg, struct avp *avp,
         goto out;
     }
 
-    ret = fd_msg_search_avp(qry, ogs_diam_rat_type, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_rat_type, &avp);
     if (ret != 0) {
         ogs_error("Failed to search RAT-Type AVP");
         error_occurred = 1;
@@ -601,7 +632,7 @@ static int pcrf_gx_ccr_cb(struct msg **msg, struct avp *avp,
         sess_data->rat_type = hdr->avp_value->i32;
     }
 
-    ret = fd_msg_search_avp(qry, ogs_diam_gx_called_station_id, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_gx_called_station_id, &avp);
     if (ret != 0) {
         ogs_error("Failed to search Called-Station-Id AVP");
         error_occurred = 1;
@@ -638,7 +669,7 @@ static int pcrf_gx_ccr_cb(struct msg **msg, struct avp *avp,
     rv = pcrf_db_qos_data(
             sess_data->imsi_bcd, sess_data->apn, &gx_message.session_data);
     if (rv != OGS_OK) {
-        ogs_error("Cannot get data for IMSI(%s)+APN(%s)",
+        ogs_warn("Cannot get data for IMSI(%s)+APN(%s)",
                 sess_data->imsi_bcd, sess_data->apn);
         result_code = OGS_DIAM_UNKNOWN_SESSION_ID;
         error_occurred = 1;
@@ -1076,22 +1107,7 @@ out:
     /* Error handling */
     if (ans) {
         /* Set the Result-Code */
-        if (result_code == OGS_DIAM_AVP_UNSUPPORTED) {
-            ret = fd_msg_rescode_set(ans,
-                        (char *)"DIAMETER_AVP_UNSUPPORTED", NULL, NULL, 1);
-        } else if (result_code == OGS_DIAM_UNKNOWN_SESSION_ID) {
-            ret = fd_msg_rescode_set(ans,
-                        (char *)"DIAMETER_UNKNOWN_SESSION_ID", NULL, NULL, 1);
-        } else if (result_code == OGS_DIAM_INVALID_AVP_VALUE) {
-            ret = fd_msg_rescode_set(ans,
-                        (char *)"DIAMETER_INVALID_AVP_VALUE", NULL, NULL, 1);
-        } else if (result_code == OGS_DIAM_MISSING_AVP) {
-            ret = fd_msg_rescode_set(ans,
-                        (char *)"DIAMETER_MISSING_AVP", NULL, NULL, 1);
-        } else {
-            ret = ogs_diam_message_experimental_rescode_set(ans, result_code);
-        }
-
+        ret = ogs_diam_message_result_code_set(ans, result_code);
         if (ret != 0) {
             ogs_error("Failed to set error result code");
         }
@@ -1157,8 +1173,9 @@ int pcrf_gx_send_rar(
     /* Initialize Message */
     memset(&gx_message, 0, sizeof(ogs_diam_gx_message_t));
 
-    /* Set default error result code */
-    rx_message->result_code = OGS_DIAM_UNKNOWN_SESSION_ID;
+    /* Rx carries base and 3GPP errors in different AVPs. */
+    rx_message->result_code = 0;
+    rx_message->experimental_result_code = 0;
 
     /* Create the request */
     ret = fd_msg_new(ogs_diam_gx_cmd_rar, MSGFL_ALLOC_ETEID, &req);
@@ -1178,7 +1195,8 @@ int pcrf_gx_send_rar(
         ogs_error("No session data");
         ret = fd_msg_free(req);
         ogs_assert(ret == 0);
-        rx_message->result_code = OGS_DIAM_UNKNOWN_PEER;
+        rx_message->experimental_result_code =
+            OGS_DIAM_RX_DIAMETER_IP_CAN_SESSION_NOT_AVAILABLE;
         return OGS_ERROR;
     }
 
@@ -1215,7 +1233,7 @@ int pcrf_gx_send_rar(
         if (rv != OGS_OK) {
             ogs_error("Cannot get data for IMSI(%s)+APN(%s)'",
                     sess_data->imsi_bcd, sess_data->apn);
-            rx_message->result_code =
+            rx_message->experimental_result_code =
                 OGS_DIAM_RX_DIAMETER_IP_CAN_SESSION_NOT_AVAILABLE;
             goto out;
         }
@@ -1226,6 +1244,8 @@ int pcrf_gx_send_rar(
             ogs_pcc_rule_t *pcc_rule = NULL;
             ogs_pcc_rule_t *db_pcc_rule = NULL;
             uint8_t qos_index = 0;
+            uint8_t qos_candidate[MAX_NUM_OF_QOS_CANDIDATE];
+            int num_of_qos_candidate = 0, k;
             ogs_media_component_t *media_component =
                 &rx_message->ims_data.media_component[i];
 
@@ -1235,30 +1255,27 @@ int pcrf_gx_send_rar(
                 continue;
             }
 
-            switch(media_component->media_type) {
-            case OGS_DIAM_RX_MEDIA_TYPE_AUDIO:
-                qos_index = OGS_QOS_INDEX_1;
-                break;
-            case OGS_DIAM_RX_MEDIA_TYPE_VIDEO:
-                qos_index = OGS_QOS_INDEX_2;
-                break;
-            case OGS_DIAM_RX_MEDIA_TYPE_CONTROL:
-                qos_index = OGS_QOS_INDEX_5;
-                break;
-            default:
+            num_of_qos_candidate = qos_candidates_from_media_type(
+                    media_component->media_type, qos_candidate);
+            if (num_of_qos_candidate == 0) {
                 ogs_error("Not implemented : [Media-Type:%d]",
                         media_component->media_type);
                 rx_message->result_code = OGS_DIAM_INVALID_AVP_VALUE;
                 goto out;
             }
 
-            for (j = 0; j < gx_message.session_data.num_of_pcc_rule; j++) {
-                if (gx_message.session_data.pcc_rule[j].qos.index ==
-                        qos_index) {
-                    db_pcc_rule = &gx_message.session_data.pcc_rule[j];
-                    break;
+            for (k = 0; k < num_of_qos_candidate && !db_pcc_rule; k++) {
+                for (j = 0;
+                        j < gx_message.session_data.num_of_pcc_rule; j++) {
+                    if (gx_message.session_data.pcc_rule[j].qos.index ==
+                            qos_candidate[k]) {
+                        db_pcc_rule = &gx_message.session_data.pcc_rule[j];
+                        break;
+                    }
                 }
             }
+            qos_index = db_pcc_rule ?
+                db_pcc_rule->qos.index : qos_candidate[0];
 
             if (!db_pcc_rule && (media_component->media_type
                     == OGS_DIAM_RX_MEDIA_TYPE_CONTROL)) {
@@ -1275,7 +1292,7 @@ int pcrf_gx_send_rar(
                         "Bearer(QCI:%d,ARP:%d) cannot support IMS signalling.",
                         gx_message.session_data.session.qos.index,
                         gx_message.session_data.session.qos.arp.priority_level);
-                    rx_message->result_code =
+                    rx_message->experimental_result_code =
                         OGS_DIAM_RX_DIAMETER_REQUESTED_SERVICE_NOT_AUTHORIZED;
                     goto out;
                 } else {
@@ -1284,10 +1301,12 @@ int pcrf_gx_send_rar(
             }
 
             if (!db_pcc_rule) {
-                ogs_error("CHECK WEBUI : No PCC Rule in DB [QoS Index:%d]",
-                        qos_index);
+                for (k = 0; k < num_of_qos_candidate; k++)
+                    ogs_error("CHECK WEBUI : No PCC Rule in DB "
+                            "[Media-Type:%d, QoS Index:%d]",
+                            media_component->media_type, qos_candidate[k]);
                 ogs_error("Please add PCC Rule using WEBUI");
-                rx_message->result_code =
+                rx_message->experimental_result_code =
                     OGS_DIAM_RX_DIAMETER_REQUESTED_SERVICE_NOT_AUTHORIZED;
                 goto out;
             }
@@ -1318,7 +1337,7 @@ int pcrf_gx_send_rar(
                 rv = ogs_pcc_rule_install_flow_from_media(
                         pcc_rule, media_component);
                 if (rv != OGS_OK) {
-                    rx_message->result_code =
+                    rx_message->experimental_result_code =
                         OGS_DIAM_RX_DIAMETER_FILTER_RESTRICTIONS;
                     ogs_error("install_flow() failed");
                     goto out;
@@ -1332,7 +1351,7 @@ int pcrf_gx_send_rar(
                 count = ogs_pcc_rule_num_of_flow_equal_to_media(
                         pcc_rule, media_component);
                 if (count == -1) {
-                    rx_message->result_code =
+                    rx_message->experimental_result_code =
                         OGS_DIAM_RX_DIAMETER_FILTER_RESTRICTIONS;
                     ogs_error("matched_flow() failed");
                     goto out;
@@ -1344,7 +1363,7 @@ int pcrf_gx_send_rar(
                     rv = ogs_pcc_rule_install_flow_from_media(
                             pcc_rule, media_component);
                     if (rv != OGS_OK) {
-                        rx_message->result_code =
+                        rx_message->experimental_result_code =
                             OGS_DIAM_RX_DIAMETER_FILTER_RESTRICTIONS;
                         ogs_error("install_flow() failed");
                         goto out;
@@ -1355,7 +1374,7 @@ int pcrf_gx_send_rar(
             /* Update QoS */
             rv = ogs_pcc_rule_update_qos_from_media(pcc_rule, media_component);
             if (rv != OGS_OK) {
-                rx_message->result_code =
+                rx_message->experimental_result_code =
                     OGS_DIAM_RX_DIAMETER_REQUESTED_SERVICE_NOT_AUTHORIZED;
                 ogs_error("update_qos() failed");
                 goto out;
@@ -1581,7 +1600,7 @@ static void pcrf_gx_raa_cb(void *data, struct msg **msg)
     }
 
     /* Value of Result Code */
-    ret = fd_msg_search_avp(*msg, ogs_diam_result_code, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_result_code, &avp);
     if (ret != 0) {
         ogs_error("Failed to search Result-Code AVP");
         error++;
@@ -1600,7 +1619,7 @@ static void pcrf_gx_raa_cb(void *data, struct msg **msg)
     } else {
 parse_experimental_result:
         /* Try experimental result code */
-        ret = fd_msg_search_avp(*msg, ogs_diam_experimental_result, &avp);
+        ret = ogs_diam_msg_search_avp(*msg, ogs_diam_experimental_result, &avp);
         if (ret != 0) {
             ogs_error("Failed to search Experimental-Result AVP");
             error++;
@@ -1634,7 +1653,7 @@ parse_experimental_result:
 
 parse_origin_host:
     /* Value of Origin-Host */
-    ret = fd_msg_search_avp(*msg, ogs_diam_origin_host, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_origin_host, &avp);
     if (ret == 0 && avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
         if (ret == 0 && hdr) {
@@ -1648,7 +1667,7 @@ parse_origin_host:
     }
 
     /* Value of Origin-Realm */
-    ret = fd_msg_search_avp(*msg, ogs_diam_origin_realm, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_origin_realm, &avp);
     if (ret == 0 && avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
         if (ret == 0 && hdr) {

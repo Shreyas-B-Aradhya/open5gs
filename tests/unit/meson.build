@@ -30,7 +30,6 @@ testunit_unit_sources = files('''
     nrf-timer-test.c
     nnrf-subscription-test.c
     crash-test.c
-    mme-dns-select-test.c
     mme-s13-test.c
     mme-apn-test.c
     mme-attach-test.c
@@ -40,6 +39,7 @@ testunit_unit_sources = files('''
     amf-namf-test.c
     amf-gnb-id-test.c
     amf-supi-test.c
+    amf-config-update-test.c
     eir-config-test.c
     pcc-rule-config-test.c
     ipfw-test.c

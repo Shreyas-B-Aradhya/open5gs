@@ -353,6 +353,16 @@ int ngap_send_amf_configuration_update(amf_gnb_t *gnb)
 
     ogs_assert(gnb);
 
+    /* TS 38.413 8.7.3.3: honour the Time To Wait received in an
+     * AMF CONFIGURATION UPDATE FAILURE from this gNB before
+     * reinitiating the procedure towards it. */
+    if (gnb->amf_config_update_wait_until &&
+            ogs_get_monotonic_time() < gnb->amf_config_update_wait_until) {
+        ogs_warn("AMFConfigurationUpdate deferred : "
+                "Time To Wait has not expired [GNB_ID:0x%x]", gnb->gnb_id);
+        return OGS_ERROR;
+    }
+
     ogs_debug("AMF-Configuration update");
 
     ngap_buffer = ngap_build_amf_configuration_update();
@@ -367,16 +377,22 @@ int ngap_send_amf_configuration_update(amf_gnb_t *gnb)
 void ngap_send_amf_configuration_update_all(void)
 {
     amf_gnb_t *gnb = NULL;
-    int count = 0;
+    int count = 0, not_sent = 0;
 
     ogs_list_for_each(&amf_self()->gnb_list, gnb) {
         if (gnb->setup_complete) {
-            ngap_send_amf_configuration_update(gnb);
-            count++;
+            if (ngap_send_amf_configuration_update(gnb) == OGS_OK)
+                count++;
+            else
+                not_sent++;
         }
     }
 
     ogs_info("AMFConfigurationUpdate sent to %d connected gNB(s)", count);
+    if (not_sent)
+        ogs_info("AMFConfigurationUpdate not sent to %d gNB(s) "
+                "(skipped sends are not retried automatically)",
+                not_sent);
 }
 
 int ngap_send_ng_setup_failure(
@@ -478,6 +494,8 @@ int ngap_send_ran_ue_context_release_command(
 
     rv = ngap_delayed_send_to_ran_ue(ran_ue, ngapbuf, duration);
     ogs_expect(rv == OGS_OK);
+    if (rv == OGS_OK)
+        ran_ue->ue_ctx_rel_command_sent = true;
 
     ogs_timer_start(ran_ue->t_ng_holding,
             amf_timer_cfg(AMF_TIMER_NG_HOLDING)->duration);
@@ -527,8 +545,15 @@ int ngap_send_paging(amf_ue_t *amf_ue)
 
                     rv = ngap_send_to_gnb(gnb, ngapbuf, NGAP_NON_UE_SIGNALLING);
                     if (rv != OGS_OK) {
-                        ogs_error("ngap_send_to_gnb() failed");
-                        return rv;
+                        /*
+                         * The Paging cannot reach this gNB, e.g. its NG
+                         * association is going away.  Keep paging the UE
+                         * through the other gNBs of the tracking area;
+                         * T3513 still supervises the paging.
+                         */
+                        ogs_error("ngap_send_to_gnb() failed [GNB_ID:%d]",
+                                gnb->gnb_id);
+                        break;
                     }
                 }
             }

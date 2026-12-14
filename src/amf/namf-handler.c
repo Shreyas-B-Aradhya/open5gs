@@ -208,7 +208,11 @@ int amf_namf_comm_handle_n1_n2_message_transfer(
                 } else {
                     ngapbuf = ngap_sess_build_initial_context_setup_request(
                             ran_ue, sess, gmmbuf, n2buf);
-                    ogs_assert(ngapbuf);
+                    if (!ngapbuf) {
+                        ogs_error("[%s:%d] Cannot build Initial Context "
+                                "Setup Request", supi, pdu_session_id);
+                        return OGS_ERROR;
+                    }
 
                     ran_ue->initial_context_setup_request_sent = true;
                 }
@@ -294,8 +298,13 @@ int amf_namf_comm_handle_n1_n2_message_transfer(
 
             } else if (CM_CONNECTED(amf_ue)) {
                 r = nas_send_pdu_session_setup_request(sess, NULL, n2buf);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
+                if (r != OGS_OK) {
+                    ogs_error("[%s:%d] Cannot send PDU session setup "
+                            "to the gNB", supi, pdu_session_id);
+                    /* The send consumes n2buf even on failure.
+                     * paging_client_error would free it again. */
+                    return OGS_ERROR;
+                }
 
             } else {
 
@@ -744,16 +753,18 @@ int amf_namf_callback_handle_dereg_notify(
                 OpenAPI_service_name_nudm_sdm, NULL,
                 amf_nudm_sdm_build_subscription_delete,
                 amf_ue, state, NULL);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        if (r != OGS_OK)
+            ogs_error("[%s] Cannot send UDM SDM unsubscribe [%d]",
+                    amf_ue->supi, r);
     } else if (PCF_AM_POLICY_ASSOCIATED(amf_ue)) {
         r = amf_ue_sbi_discover_and_send(
                 OpenAPI_service_name_npcf_am_policy_control,
                 NULL,
                 amf_npcf_am_policy_control_build_delete,
                 amf_ue, state, NULL);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        if (r != OGS_OK)
+            ogs_error("[%s] Cannot send AM policy association delete [%d]",
+                    amf_ue->supi, r);
     }
 
 cleanup:
@@ -766,37 +777,10 @@ cleanup:
     return OGS_OK;
 }
 
-static int update_rat_res_add_one(cJSON *restriction,
-                                  OpenAPI_list_t *restrictions, long index)
-{
-    void *restr;
-
-    if (!cJSON_IsString(restriction)) {
-        ogs_error("Invalid type of ratRestriction element");
-        return OGS_ERROR;
-    }
-
-    restr = (void *) OpenAPI_rat_type_FromString(cJSON_GetStringValue(restriction));
-    if (!restr) {
-        ogs_error("No restr");
-        return OGS_ERROR;
-    }
-
-    if (index == restrictions->count) {
-        OpenAPI_list_add(restrictions, restr);
-    } else if (restrictions->count < index && index <= 0) {
-        OpenAPI_list_insert_prev(
-            restrictions, OpenAPI_list_find(restrictions, index), restr);
-    } else {
-        ogs_error("Can't add RAT restriction to invalid index");
-        return OGS_ERROR;
-    }
-    return OGS_OK;
-}
-
 static int update_rat_res_array(cJSON *json_restrictions,
-                                OpenAPI_list_t *restrictions)
+        OpenAPI_list_t *restrictions)
 {
+    OpenAPI_list_t updated = {0};
     cJSON *restriction;
 
     if (!cJSON_IsArray(json_restrictions)) {
@@ -804,22 +788,56 @@ static int update_rat_res_array(cJSON *json_restrictions,
         return OGS_ERROR;
     }
 
-    OpenAPI_list_clear(restrictions);
-
+    /* Keep the current restrictions if any replacement element is invalid. */
     cJSON_ArrayForEach(restriction, json_restrictions) {
-        if (update_rat_res_add_one(restriction, restrictions,
-                                   restrictions->count) != OGS_OK) {
-            return OGS_ERROR;
+        OpenAPI_rat_type_e rat;
+
+        if (!cJSON_IsString(restriction)) {
+            ogs_error("Invalid type of ratRestrictions element");
+            goto invalid;
         }
+
+        rat = OpenAPI_rat_type_FromString(cJSON_GetStringValue(restriction));
+        if (!rat) {
+            ogs_error("Unsupported RAT in ratRestrictions");
+            goto invalid;
+        }
+
+        OpenAPI_list_add(&updated, (void *)rat);
     }
+
+    OpenAPI_list_clear(restrictions);
+    *restrictions = updated;
     return OGS_OK;
+
+invalid:
+    OpenAPI_list_clear(&updated);
+    return OGS_ERROR;
+}
+
+static bool is_rat_restriction_element(const char *path)
+{
+    return path && !strncmp(path, "/ratRestrictions/",
+            strlen("/ratRestrictions/"));
 }
 
 static int update_rat_res(OpenAPI_change_item_t *item_change,
                           OpenAPI_list_t *restrictions)
 {
-
     if (!item_change->path) {
+        ogs_error("No 'path' field present");
+        return OGS_ERROR;
+    }
+
+    /*
+     * TS 29.503 section 5.2.2.5.2 requires the UDM to send the complete
+     * array. The AMF skips unsupported RATs when reading subscription
+     * data, so a UDM index may refer to a different RAT in our list.
+     */
+    if (is_rat_restriction_element(item_change->path) ||
+            (item_change->op == OpenAPI_change_type_MOVE &&
+             is_rat_restriction_element(item_change->from))) {
+        ogs_error("Unsupported ratRestrictions index, send the complete array");
         return OGS_ERROR;
     }
 
@@ -850,42 +868,19 @@ static int update_rat_res(OpenAPI_change_item_t *item_change,
             }
         } else if (!strcmp(item_change->path, "/ratRestrictions")) {
             return update_rat_res_array(json, restrictions);
-        } else if (strstr(item_change->path, "/ratRestrictions/") ==
-                   item_change->path) {
-            char *index = item_change->path + strlen("/ratRestrictions/");
-            long i = strcmp(index, "-") ? atol(index) : restrictions->count;
-
-            return update_rat_res_add_one(json, restrictions, i);
         }
         return OGS_OK;
     }
 
     case OpenAPI_change_type__REMOVE:
-        if (!strcmp(item_change->path, "")) {
+        if (!strcmp(item_change->path, "") ||
+                !strcmp(item_change->path, "/ratRestrictions"))
             OpenAPI_list_clear(restrictions);
-            return OGS_OK;
-        } else if (!strcmp(item_change->path, "/ratRestrictions")) {
-            OpenAPI_list_clear(restrictions);
-            return OGS_OK;
-        } else if (strstr(item_change->path, "/ratRestrictions/") ==
-                   item_change->path) {
-            char *index = item_change->path + strlen("/ratRestrictions/");
-            long i = atol(index);
-
-            if (restrictions->count < i && i <= 0) {
-            OpenAPI_list_remove(
-                restrictions, OpenAPI_list_find(restrictions, i));
-            } else {
-                ogs_error("Can't add RAT restriction to invalid index");
-                return OGS_ERROR;
-            }
-        }
         return OGS_OK;
 
     default:
         return OGS_OK;
     }
-
 }
 
 static int update_ambr_check_one(cJSON *obj, uint64_t *limit,
@@ -1110,16 +1105,18 @@ int amf_namf_callback_handle_sdm_data_change_notify(
                         OpenAPI_service_name_nudm_sdm, NULL,
                         amf_nudm_sdm_build_subscription_delete,
                         amf_ue, state, NULL);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
+                if (r != OGS_OK)
+                    ogs_error("[%s] Cannot send UDM SDM unsubscribe [%d]",
+                            amf_ue->supi, r);
             } else if (PCF_AM_POLICY_ASSOCIATED(amf_ue)) {
                 r = amf_ue_sbi_discover_and_send(
                         OpenAPI_service_name_npcf_am_policy_control,
                         NULL,
                         amf_npcf_am_policy_control_build_delete,
                         amf_ue, state, NULL);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
+                if (r != OGS_OK)
+                    ogs_error("[%s] Cannot send AM policy association delete [%d]",
+                            amf_ue->supi, r);
             }
 
         } else if (ambr_changed) {
@@ -1993,15 +1990,20 @@ int amf_namf_comm_handle_registration_status_update_request(
                 uint8_t psi = *(double *)node->data;
                 sess = amf_sess_find_by_psi(amf_ue, psi);
                 if (SESSION_CONTEXT_IN_SMF(sess)) {
+                    int r;
                     amf_nsmf_pdusession_sm_context_param_t param;
 
                     memset(&param, 0, sizeof(param));
                     param.ue_location = true;
                     param.ue_timezone = true;
 
-                    amf_sbi_send_release_session(
+                    r = amf_sbi_send_release_session(
                             ran_ue, sess,
                             AMF_RELEASE_SM_CONTEXT_NO_STATE, &param);
+                    if (r != OGS_OK)
+                        ogs_error("[%s:%d] Cannot send SM context release "
+                                "after registration status update [%d]",
+                                amf_ue->supi, psi, r);
                 } else {
                     ogs_error("[%s] No Session Context PSI[%d]",
                             amf_ue->supi, psi);

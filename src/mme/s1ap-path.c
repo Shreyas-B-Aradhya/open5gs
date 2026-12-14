@@ -158,7 +158,8 @@ int s1ap_send_to_esm(
 }
 
 int s1ap_send_to_nas(enb_ue_t *enb_ue,
-        S1AP_ProcedureCode_t procedureCode, S1AP_NAS_PDU_t *nasPdu)
+        S1AP_ProcedureCode_t procedureCode, S1AP_NAS_PDU_t *nasPdu,
+        mme_ue_t *mme_ue_from_stmsi)
 {
     int rv;
 
@@ -198,6 +199,12 @@ int s1ap_send_to_nas(enb_ue_t *enb_ue,
     case OGS_NAS_SECURITY_HEADER_PLAIN_NAS_MESSAGE:
         break;
     case OGS_NAS_SECURITY_HEADER_FOR_SERVICE_REQUEST_MESSAGE:
+        /* TS 24.301 Table 8.2.25.1: header, KSI/sequence number, short MAC. */
+        if (nasbuf->len < 4) {
+            ogs_error("NAS Service Request too short [%d]", (int)nasbuf->len);
+            ogs_pkbuf_free(nasbuf);
+            return OGS_ERROR;
+        }
         security_header_type.service_request = 1;
         break;
     case OGS_NAS_SECURITY_HEADER_INTEGRITY_PROTECTED:
@@ -305,6 +312,8 @@ int s1ap_send_to_nas(enb_ue_t *enb_ue,
             return OGS_ERROR;
         }
         e->enb_ue_id = enb_ue->id;
+        if (security_header_type.service_request && mme_ue_from_stmsi)
+            e->mme_ue_id_from_stmsi = mme_ue_from_stmsi->id;
         e->s1ap_code = procedureCode;
         e->nas_type = security_header_type.type;
         e->mac_failed = mac_failed;
@@ -575,8 +584,15 @@ int s1ap_send_paging(mme_ue_t *mme_ue, S1AP_CNDomain_t cn_domain)
 
                 rv = s1ap_send_to_enb(enb, s1apbuf, S1AP_NON_UE_SIGNALLING);
                 if (rv != OGS_OK) {
-                    ogs_error("s1ap_send_to_enb() failed");
-                    return rv;
+                    /*
+                     * The Paging cannot reach this eNB, e.g. its S1
+                     * association is going away.  Keep paging the UE
+                     * through the other eNBs of the tracking area;
+                     * T3413 still supervises the paging.
+                     */
+                    ogs_error("s1ap_send_to_enb() failed [ENB_ID:%d]",
+                            enb->enb_id);
+                    break;
                 }
             }
         }

@@ -179,7 +179,7 @@ void sgwc_s11_handle_create_session_request(
     ogs_gtp2_f_teid_t *mme_s11_teid = NULL;
     ogs_gtp2_f_teid_t *pgw_s5c_teid = NULL;
     ogs_gtp2_uli_t uli;
-    ogs_gtp2_bearer_qos_t bearer_qos;
+    ogs_gtp2_bearer_qos_t bearer_qos, default_bearer_qos = {0};
     char apn[OGS_MAX_APN_LEN+1];
 
     ogs_assert(s11_xact);
@@ -216,14 +216,6 @@ void sgwc_s11_handle_create_session_request(
         ogs_error("No Bearer");
         cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
     }
-    if (req->bearer_contexts_to_be_created[0].eps_bearer_id.presence == 0) {
-        ogs_error("No EPS Bearer ID");
-        cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
-    }
-    if (req->bearer_contexts_to_be_created[0].bearer_level_qos.presence == 0) {
-        ogs_error("No Bearer QoS");
-        cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
-    }
     if (req->access_point_name.presence == 0) {
         ogs_error("No APN");
         cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
@@ -251,6 +243,39 @@ void sgwc_s11_handle_create_session_request(
 
     if (cause_value != OGS_GTP2_CAUSE_REQUEST_ACCEPTED)
         goto cleanup;
+
+    /*
+     * Validate mandatory bearer IEs before replacing an existing session.
+     * A rejected request must not discard the previous bearers.
+     */
+    for (i = 0; i < OGS_BEARER_PER_UE; i++) {
+        if (req->bearer_contexts_to_be_created[i].presence == 0)
+            break;
+        if (req->bearer_contexts_to_be_created[i].eps_bearer_id.presence == 0) {
+            ogs_error("Missing EPS Bearer ID in Create Session Request "
+                    "[bearer-index:%d]", i);
+            cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
+            goto cleanup;
+        }
+        if (req->bearer_contexts_to_be_created[i].
+                bearer_level_qos.presence == 0) {
+            ogs_error("Missing Bearer QoS in Create Session Request "
+                    "[bearer-index:%d]", i);
+            cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
+            goto cleanup;
+        }
+
+        decoded = ogs_gtp2_parse_bearer_qos(
+                i == 0 ? &default_bearer_qos : &bearer_qos,
+                &req->bearer_contexts_to_be_created[i].bearer_level_qos);
+        if (GTP2_BEARER_QOS_LEN != decoded) {
+            ogs_error("Invalid Bearer QoS IE in Create Session Request "
+                    "[bearer-index:%d, decoded:%u, expected:%d]",
+                    i, decoded, GTP2_BEARER_QOS_LEN);
+            cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+            goto cleanup;
+        }
+    }
 
     /* Add Session */
     sess = sgwc_sess_find_by_ebi(sgwc_ue,
@@ -312,25 +337,6 @@ void sgwc_s11_handle_create_session_request(
     for (i = 0; i < OGS_BEARER_PER_UE; i++) {
         if (req->bearer_contexts_to_be_created[i].presence == 0)
             break;
-        if (req->bearer_contexts_to_be_created[i].eps_bearer_id.presence == 0) {
-            ogs_error("No EPS Bearer ID");
-            break;
-        }
-        if (req->bearer_contexts_to_be_created[i].
-                bearer_level_qos.presence == 0) {
-            ogs_error("No Bearer QoS");
-            break;
-        }
-
-        decoded = ogs_gtp2_parse_bearer_qos(&bearer_qos,
-                &req->bearer_contexts_to_be_created[i].bearer_level_qos);
-        if (GTP2_BEARER_QOS_LEN != decoded) {
-            ogs_error("Invalid Bearer QoS IE in Create Session Request "
-                    "(decoded=%d, expected=%d)", decoded, GTP2_BEARER_QOS_LEN);
-            cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
-            goto cleanup;
-        }
-
         bearer = sgwc_bearer_add(sess);
         ogs_assert(bearer);
 
@@ -366,8 +372,6 @@ void sgwc_s11_handle_create_session_request(
             far = dl_tunnel->far;
             ogs_assert(far);
 
-            far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
-
             rv = ogs_pfcp_ip_to_outer_header_creation(
                     &dl_tunnel->remote_ip, &far->outer_header_creation,
                     &far->outer_header_creation_len);
@@ -376,6 +380,7 @@ void sgwc_s11_handle_create_session_request(
                 cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
                 goto cleanup;
             }
+            far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
             far->outer_header_creation.teid = dl_tunnel->remote_teid;
         }
 
@@ -408,8 +413,6 @@ void sgwc_s11_handle_create_session_request(
             far = ul_tunnel->far;
             ogs_assert(far);
 
-            far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
-
             rv = ogs_pfcp_ip_to_outer_header_creation(
                     &ul_tunnel->remote_ip, &far->outer_header_creation,
                     &far->outer_header_creation_len);
@@ -418,17 +421,18 @@ void sgwc_s11_handle_create_session_request(
                 cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
                 goto cleanup;
             }
+            far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
             far->outer_header_creation.teid = ul_tunnel->remote_teid;
         }
 
         /* Set Session QoS from Default Bearer Level QoS */
         if (i == 0) {
-            sess->session.qos.index = bearer_qos.qci;
-            sess->session.qos.arp.priority_level = bearer_qos.priority_level;
+            sess->session.qos.index = default_bearer_qos.qci;
+            sess->session.qos.arp.priority_level = default_bearer_qos.priority_level;
             sess->session.qos.arp.pre_emption_capability =
-                            bearer_qos.pre_emption_capability;
+                            default_bearer_qos.pre_emption_capability;
             sess->session.qos.arp.pre_emption_vulnerability =
-                            bearer_qos.pre_emption_vulnerability;
+                            default_bearer_qos.pre_emption_vulnerability;
         }
     }
 
@@ -466,7 +470,7 @@ void sgwc_s11_handle_modify_bearer_request(
         sgwc_ue_t *sgwc_ue, ogs_gtp_xact_t *s11_xact,
         ogs_pkbuf_t *gtpbuf, ogs_gtp2_message_t *message)
 {
-    int rv, i = 0;
+    int rv, i, num_bearers;
     uint16_t decoded;
     uint8_t cause_value = 0;
 
@@ -475,6 +479,7 @@ void sgwc_s11_handle_modify_bearer_request(
 
     sgwc_sess_t *sess = NULL;
     sgwc_bearer_t *bearer = NULL;
+    sgwc_bearer_t *bearers[OGS_BEARER_PER_UE];
     sgwc_tunnel_t *dl_tunnel = NULL;
     ogs_pfcp_pdr_t *pdr = NULL;
     ogs_pfcp_far_t *far = NULL;
@@ -511,38 +516,50 @@ void sgwc_s11_handle_modify_bearer_request(
      *****************************************/
     ogs_assert(cause_value == OGS_GTP2_CAUSE_REQUEST_ACCEPTED);
 
-    for (i = 0; i < OGS_BEARER_PER_UE; i++) {
-        ogs_pfcp_xact_t *current_xact = NULL;
+    if (req->bearer_contexts_to_be_modified[0].presence == 0) {
+        ogs_error("No Bearer Context to be modified");
+        cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
+        goto cleanup;
+    }
 
-        if (req->bearer_contexts_to_be_modified[i].presence == 0) {
-            cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
+    /* Validate the entire list before changing any bearer or PFCP state. */
+    for (i = 0; i < OGS_BEARER_PER_UE; i++) {
+        if (req->bearer_contexts_to_be_modified[i].presence == 0)
             break;
-        }
+
         if (req->bearer_contexts_to_be_modified[i].eps_bearer_id.
             presence == 0) {
+            ogs_error("No EPS Bearer ID in Bearer Context[%d]", i);
             cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
-            break;
+            goto cleanup;
         }
         if (req->bearer_contexts_to_be_modified[i].s1_u_enodeb_f_teid.
             presence == 0) {
+            ogs_error("No S1-U eNodeB F-TEID in Bearer Context[%d]", i);
             cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
-            break;
+            goto cleanup;
         }
         if (ogs_gtp2_f_teid_check(&req->bearer_contexts_to_be_modified[i].
                     s1_u_enodeb_f_teid) != OGS_OK) {
             cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
-            break;
+            goto cleanup;
         }
 
-        bearer = sgwc_bearer_find_by_ue_ebi(sgwc_ue,
+        bearers[i] = sgwc_bearer_find_by_ue_ebi(sgwc_ue,
                     req->bearer_contexts_to_be_modified[i].eps_bearer_id.u8);
-        if (!bearer) {
+        if (!bearers[i]) {
             ogs_error("Unknown EPS Bearer ID[%d]",
                     req->bearer_contexts_to_be_modified[i].eps_bearer_id.u8);
             cause_value = OGS_GTP2_CAUSE_CONTEXT_NOT_FOUND;
-            break;
+            goto cleanup;
         }
+    }
+    num_bearers = i;
 
+    for (i = 0; i < num_bearers; i++) {
+        ogs_pfcp_xact_t *current_xact = NULL;
+
+        bearer = bearers[i];
         sess = sgwc_sess_find_by_id(bearer->sess_id);
         ogs_assert(sess);
 
@@ -620,8 +637,6 @@ void sgwc_s11_handle_modify_bearer_request(
         far = dl_tunnel->far;
         ogs_assert(far);
 
-        far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
-
         rv = ogs_pfcp_ip_to_outer_header_creation(&dl_tunnel->remote_ip,
                 &far->outer_header_creation, &far->outer_header_creation_len);
         if (rv != OGS_OK) {
@@ -629,6 +644,7 @@ void sgwc_s11_handle_modify_bearer_request(
             cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
             goto cleanup;
         }
+        far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
         far->outer_header_creation.teid = dl_tunnel->remote_teid;
 
         ogs_info("    sess_id=%d current_xact=%p flags=0x%llx, bearer[EBI=%d]",
@@ -637,11 +653,6 @@ void sgwc_s11_handle_modify_bearer_request(
 
         ogs_list_add(&current_xact->bearer_to_modify_list,
                         &bearer->to_modify_node);
-    }
-
-    if (i == 0) {
-        ogs_error("No Bearer");
-        goto cleanup;
     }
 
     if (req->user_location_information.presence == 1) {
@@ -1073,8 +1084,6 @@ void sgwc_s11_handle_create_bearer_response(
     far = dl_tunnel->far;
     ogs_assert(far);
 
-    far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
-
     rv = ogs_pfcp_ip_to_outer_header_creation(&dl_tunnel->remote_ip,
             &far->outer_header_creation, &far->outer_header_creation_len);
     if (rv != OGS_OK) {
@@ -1082,6 +1091,7 @@ void sgwc_s11_handle_create_bearer_response(
         cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
         goto cleanup;
     }
+    far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
     far->outer_header_creation.teid = dl_tunnel->remote_teid;
 
     if (rsp->user_location_information.presence == 1) {
@@ -1786,8 +1796,6 @@ void sgwc_s11_handle_create_indirect_data_forwarding_tunnel_request(
             far = tunnel->far;
             ogs_assert(far);
 
-            far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
-
             rv = ogs_pfcp_ip_to_outer_header_creation(
                     &tunnel->remote_ip,
                     &far->outer_header_creation,
@@ -1797,6 +1805,7 @@ void sgwc_s11_handle_create_indirect_data_forwarding_tunnel_request(
                 cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
                 goto cleanup;
             }
+            far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
             far->outer_header_creation.teid = tunnel->remote_teid;
 
             ogs_info("    SGW_DL_TEID[%d] ENB_DL_TEID[%d]",
@@ -1847,8 +1856,6 @@ void sgwc_s11_handle_create_indirect_data_forwarding_tunnel_request(
             far = tunnel->far;
             ogs_assert(far);
 
-            far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
-
             rv = ogs_pfcp_ip_to_outer_header_creation(
                     &tunnel->remote_ip,
                     &far->outer_header_creation,
@@ -1858,6 +1865,7 @@ void sgwc_s11_handle_create_indirect_data_forwarding_tunnel_request(
                 cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
                 goto cleanup;
             }
+            far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
             far->outer_header_creation.teid = tunnel->remote_teid;
 
             ogs_info("    SGW_UL_TEID[%d] ENB_UL_TEID[%d]",

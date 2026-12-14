@@ -19,7 +19,7 @@
 #include "registration-audit.h"
 
 #define DEFAULT_REGISTRATION_REJECT_CSV \
-    "/open5gs/install/var/log/open5gs/unauthorized_registration_attempts.csv"
+    "/var/log/kamailio/unauthorized_registration_attempts.csv"
 #define REGISTRATION_REJECT_CSV_HEADER \
     "date,time,imei,imsi,supi_or_suci,registration_reject_cause," \
     "registration_reject_reason\n"
@@ -152,6 +152,26 @@ static bool digits_only(const char *value)
     return true;
 }
 
+/*
+ * IMSI/IMEI as a spreadsheet text cell: ="001010400000011".
+ * Written bare, Excel and LibreOffice read a 15-digit value as a number,
+ * show it as 1.0101E+12 and drop the leading zeros of the MCC. The
+ * ="..." form keeps the exact digits. Non-numeric values such as
+ * "unknown" are written unchanged.
+ */
+static const char *csv_digits_as_text(
+        const char *value, char *buffer, size_t size)
+{
+    int length;
+
+    if (!digits_only(value))
+        return value;
+    length = snprintf(buffer, size, "=\"%s\"", value);
+    if (length < 0 || (size_t)length >= size)
+        return value;
+    return buffer;
+}
+
 static int write_all(int fd, const char *buffer, size_t length)
 {
     size_t written = 0;
@@ -279,6 +299,7 @@ int amf_registration_reject_audit_append(
     const char *reason = gmm_cause_name(gmm_cause);
     char imei_bcd[OGS_MAX_IMSI_BCD_LEN+1] = "";
     char imsi_bcd[OGS_MAX_IMSI_BCD_LEN+1] = "";
+    char imei_cell[OGS_MAX_IMSI_BCD_LEN+4], imsi_cell[OGS_MAX_IMSI_BCD_LEN+4];
     char temp_path[OGS_MAX_FILEPATH_LEN];
     char row[768];
     struct timeval tv;
@@ -317,7 +338,9 @@ int amf_registration_reject_audit_append(
             "%04d-%02d-%02d,%02d:%02d:%02d,%s,%s,%s,%u,%s\n",
             local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
             local.tm_hour, local.tm_min, local.tm_sec,
-            imei, imsi, identity, (unsigned int)gmm_cause, reason);
+            csv_digits_as_text(imei, imei_cell, sizeof(imei_cell)),
+            csv_digits_as_text(imsi, imsi_cell, sizeof(imsi_cell)),
+            identity, (unsigned int)gmm_cause, reason);
     if (row_length < 0 || (size_t)row_length >= sizeof(row)) {
         ogs_error("Cannot format registration reject CSV row");
         return OGS_ERROR;

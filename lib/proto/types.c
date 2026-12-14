@@ -738,9 +738,14 @@ int ogs_fqdn_parse(char *dst, const char *src, int length)
 
     while (i+1 <= length) {
         len = src[i++];
-        if ((j + len + 1) > length) {
-            ogs_error("Invalid FQDN encoding[j:%d+len:%d] + 1 > length[%d]",
-                    j, len, length);
+        /*
+         * Check the INPUT offset as well: near the end of the input the '.'
+         * separator is not written, so j can lag behind i and j + len + 1
+         * alone does not bound the read of src[i..i+len).
+         */
+        if ((j + len + 1) > length || (i + len) > length) {
+            ogs_error("Invalid FQDN encoding[i:%d j:%d+len:%d] > length[%d]",
+                    i, j, len, length);
             ogs_log_hexdump(OGS_LOG_ERROR, (unsigned char *)src, length);
             return -EINVAL;
         }
@@ -1418,6 +1423,17 @@ int ogs_pcc_rule_install_flow_from_media(
     }
 
     return OGS_OK;
+}
+
+bool ogs_qos_index_is_non_gbr(uint8_t index)
+{
+    switch (index) {
+    case 5: case 6: case 7: case 8: case 9: case 10:
+    case 69: case 70: case 79: case 80:
+        return true;
+    default:
+        return false;
+    }
 }
 
 int ogs_pcc_rule_update_qos_from_media(

@@ -26,7 +26,6 @@
 #include "s1ap-path.h"
 #include "mme-s11-build.h"
 #include "mme-sm.h"
-#include "mme-dns.h"
 
 static void _gtpv1v2_c_recv_cb(short when, ogs_socket_t fd, void *data)
 {
@@ -172,10 +171,6 @@ static void timeout(ogs_gtp_xact_t *xact, void *data)
     ogs_assert(mme_ue);
     enb_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
 
-    if (type == OGS_GTP2_CREATE_SESSION_REQUEST_TYPE &&
-        mme_dns_retry_on_gtp_timeout(sess))
-        return;
-
     switch (type) {
     case OGS_GTP2_DELETE_SESSION_REQUEST_TYPE:
         if (xact->delete_action ==
@@ -277,26 +272,7 @@ void mme_gtp_close(void)
     ogs_socknode_remove_all(&ogs_gtp_self()->gtpc_list6);
 }
 
-/*
- * NOTE: OGS_OK does not guarantee that the CSR has been sent.
- * With DNS-based selection enabled the request may be deferred until
- * MME_EVENT_DNS_RESOLVED; callers asserting on OGS_OK (e.g. inside
- * ogs_assert(OGS_OK == ...)) rely on this and MUST NOT expect a GTP
- * transaction to exist on return.
- */
 int mme_gtp_send_create_session_request(
-        enb_ue_t *enb_ue, mme_sess_t *sess, int create_action)
-{
-    if (mme_dns_enabled()) {
-        int rc = mme_dns_prepare(enb_ue, sess, create_action);
-        if (rc == MME_DNS_DEFERRED)
-            return OGS_OK;  /* CSR is sent on MME_EVENT_DNS_RESOLVED */
-    }
-    return mme_gtp_send_create_session_request_now(
-            enb_ue, sess, create_action);
-}
-
-int mme_gtp_send_create_session_request_now(
         enb_ue_t *enb_ue, mme_sess_t *sess, int create_action)
 {
     int rv;
@@ -507,11 +483,10 @@ int mme_gtp_send_create_bearer_response(
 }
 
 int mme_gtp_send_update_bearer_response(
-        mme_bearer_t *bearer, uint8_t cause_value)
+        mme_bearer_t *bearer, ogs_gtp_xact_t *xact, uint8_t cause_value)
 {
     int rv;
 
-    ogs_gtp_xact_t *xact = NULL, *next_xact = NULL;
     mme_ue_t *mme_ue = NULL;
     sgw_ue_t *sgw_ue = NULL;
 
@@ -524,36 +499,12 @@ int mme_gtp_send_update_bearer_response(
     sgw_ue = sgw_ue_find_by_id(mme_ue->sgw_ue_id);
     ogs_assert(sgw_ue);
 
-    /*
-     * Issues #3240
-     *
-     * SMF->SGW-C->MME: First Update Bearer Request
-     * MME->UE:         First Modify EPS bearer context request
-     * SMF->SGW-C->MME: Second Update Bearer Request
-     * MME->UE:         Second Modify EPS bearer context request
-     * UE->MME:         First Modify EPS bearer context accept
-     * MME->SGW-C->SMF: First Update Bearer Response
-     * UE->MME:         Second Modify EPS bearer context accept
-     * MME->SGW-C->SMF: Second Update Bearer Response
-     *
-     * After sending the Update Bearer Response, remove the corresponding
-     * Transaction Node from the list managed by the Bearer Context.
-     */
-    ogs_list_for_each_entry_safe(
-            &bearer->update.xact_list, next_xact, xact, to_update_node) {
-        ogs_list_remove(&bearer->update.xact_list, &xact->to_update_node);
-        break;
-    }
     if (!xact) {
         ogs_warn("GTP transaction(UPDATE) has already been removed");
         return OGS_OK;
     }
 
-    /*
-     * eNB sends Modify EPS Bearer Accept to the MME
-     * MME can send Update Bearer Response to the SGW-C,
-     * so stop the peer waiting timer
-     */
+    ogs_list_remove(&bearer->update.xact_list, &xact->to_update_node);
     ogs_timer_stop(xact->tm_peer);
 
     memset(&h, 0, sizeof(ogs_gtp2_header_t));

@@ -595,7 +595,12 @@ void ngap_handle_initial_ue_message(amf_gnb_t *gnb, ogs_ngap_message_t *message)
         return;
     }
 
-    /* Find AMF_UE if 5G-S_TMSI included */
+    /*
+     * Issue #5217
+     *
+     * The NGAP 5G-S-TMSI is only a lookup hint. Leave the serving NG
+     * connection in place until NAS decides whether to reuse the UE context.
+     */
     if (FiveG_S_TMSI) {
         ogs_nas_5gs_guti_t nas_guti;
         uint8_t region;
@@ -681,58 +686,6 @@ void ngap_handle_initial_ue_message(amf_gnb_t *gnb, ogs_ngap_message_t *message)
         ogs_assert(r != OGS_ERROR);
         ran_ue_remove(ran_ue);
         return;
-    }
-
-    /*
-     * If the message is malformed, do not replace the old NG context
-     * or associate this RAN UE with the AMF UE.
-     */
-    if (amf_ue) {
-        if (amf_ue->registration_session_release_pending) {
-            ogs_error("[%s] Ignore new NG context while registration session "
-                    "release is pending", amf_ue->supi);
-            r = ngap_send_ran_ue_context_release_command(ran_ue,
-                    NGAP_Cause_PR_nas, NGAP_CauseNas_normal_release,
-                    NGAP_UE_CTX_REL_NG_CONTEXT_REMOVE, 0);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-            return;
-        }
-        /* If NAS(amf_ue_t) has already been associated with
-         * older NG(ran_ue_t) context */
-        if (CM_CONNECTED(amf_ue)) {
-/*
- * Issue #2786
- *
- * In cases where the UE sends an Integrity Un-Protected Registration
- * Request or Service Request, there is an issue of sending
- * a UEContextReleaseCommand for the OLD RAN Context.
- *
- * For example, if the UE switchs off and power-on after
- * the first connection, the 5G Core sends a UEContextReleaseCommand.
- *
- * However, since there is no RAN context for this on the gNB,
- * the gNB does not send a UEContextReleaseComplete,
- * so the deletion of the RAN Context does not function properly.
- *
- * To solve this problem, the 5G Core has been modified to implicitly
- * delete the RAN Context instead of sending a UEContextReleaseCommand.
- */
-            HOLDING_NG_CONTEXT(amf_ue);
-        }
-        amf_ue_associate_ran_ue(amf_ue, ran_ue);
-
-        /*
-         * TS 24.501
-         * 5.3.7 Handling of the periodic registration update timer
-         *
-         * The mobile reachable timer shall be stopped
-         * when a NAS signalling connection is established for the UE.
-         * The implicit de-registration timer shall be stopped
-         * when a NAS signalling connection is established for the UE.
-         */
-        CLEAR_AMF_UE_TIMER(amf_ue->mobile_reachable);
-        CLEAR_AMF_UE_TIMER(amf_ue->implicit_deregistration);
     }
 
     ogs_ngap_ASN_to_nr_cgi(
@@ -1175,10 +1128,11 @@ void ngap_handle_initial_context_setup_response(
                 OpenAPI_service_name_nsmf_pdusession, NULL,
                 amf_nsmf_pdusession_build_update_sm_context,
                 ran_ue, sess, AMF_UPDATE_SM_CONTEXT_ACTIVATED, &param);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-
         ogs_pkbuf_free(param.n2smbuf);
+        /* The other sessions and the UE's pending NAS work are independent. */
+        if (r != OGS_OK)
+            ogs_error("[%s:%d] Failed to send Initial Context Setup Response "
+                    "to SMF [%d]", amf_ue->supi, sess->psi, r);
     }
 
     /*
@@ -2241,10 +2195,10 @@ void ngap_handle_pdu_session_resource_setup_response(
                     OpenAPI_service_name_nsmf_pdusession, NULL,
                     amf_nsmf_pdusession_build_update_sm_context,
                     ran_ue, sess, AMF_UPDATE_SM_CONTEXT_ACTIVATED, &param);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-
             ogs_pkbuf_free(param.n2smbuf);
+            if (r != OGS_OK)
+                ogs_error("[%s:%d] Failed to send PDU session setup response "
+                        "to SMF [%d]", amf_ue->supi, sess->psi, r);
         }
     } else if (PDUSessionFailedList) {
         for (i = 0; i < OGS_ASN_LIST_COUNT(PDUSessionFailedList); i++) {
@@ -2374,10 +2328,10 @@ void ngap_handle_pdu_session_resource_setup_response(
                     OpenAPI_service_name_nsmf_pdusession, NULL,
                     amf_nsmf_pdusession_build_update_sm_context,
                     ran_ue, sess, AMF_UPDATE_SM_CONTEXT_SETUP_FAIL, &param);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-
             ogs_pkbuf_free(param.n2smbuf);
+            if (r != OGS_OK)
+                ogs_error("[%s:%d] Failed to send PDU session setup failure "
+                        "to SMF [%d]", amf_ue->supi, sess->psi, r);
         }
     } else {
         ogs_error("No PDUSessionResourceList");
@@ -2546,10 +2500,10 @@ void ngap_handle_pdu_session_resource_modify_response(
                 OpenAPI_service_name_nsmf_pdusession, NULL,
                 amf_nsmf_pdusession_build_update_sm_context,
                 ran_ue, sess, AMF_UPDATE_SM_CONTEXT_MODIFIED, &param);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-
         ogs_pkbuf_free(param.n2smbuf);
+        if (r != OGS_OK)
+            ogs_error("[%s:%d] Failed to send PDU session modify response "
+                    "to SMF [%d]", amf_ue->supi, sess->psi, r);
     }
 }
 
@@ -2712,10 +2666,12 @@ void ngap_handle_pdu_session_resource_release_response(
                 OpenAPI_service_name_nsmf_pdusession, NULL,
                 amf_nsmf_pdusession_build_update_sm_context,
                 ran_ue, sess, AMF_UPDATE_SM_CONTEXT_N2_RELEASED, &param);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-
         ogs_pkbuf_free(param.n2smbuf);
+        if (r != OGS_OK) {
+            ogs_error("[%s:%d] Failed to send PDU session release response "
+                    "to SMF [%d]", amf_ue->supi, sess->psi, r);
+            continue;
+        }
 
         sess->pdu_session_resource_release_complete = true;
         if (sess->pdu_session_release_complete_received == true)
@@ -2875,6 +2831,7 @@ void ngap_handle_path_switch_request(
 {
     char buf[OGS_ADDRSTRLEN];
     int i, r;
+    bool smf_update_sent = false;
 
     amf_ue_t *amf_ue = NULL;
     ran_ue_t *ran_ue = NULL;
@@ -3354,11 +3311,17 @@ void ngap_handle_path_switch_request(
                 amf_nsmf_pdusession_build_update_sm_context,
                 ran_ue, sess,
                 AMF_UPDATE_SM_CONTEXT_PATH_SWITCH_REQUEST, &param);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-
         ogs_pkbuf_free(param.n2smbuf);
+        if (r == OGS_OK)
+            smf_update_sent = true;
+        else
+            ogs_error("[%s:%d] Failed to send Path Switch Request "
+                    "to SMF [%d]", amf_ue->supi, sess->psi, r);
     }
+
+    /* Advance the Next Hop only if an SMF reply can continue this procedure. */
+    if (!smf_update_sent)
+        return;
 
     /*
      * Update Security Context (NextHop)
@@ -3378,6 +3341,7 @@ void ngap_handle_handover_required(
 {
     char buf[OGS_ADDRSTRLEN];
     int i, r;
+    bool smf_update_sent = false;
 
     amf_ue_t *amf_ue = NULL;
     ran_ue_t *source_ue = NULL, *target_ue = NULL;
@@ -3797,10 +3761,21 @@ void ngap_handle_handover_required(
                 amf_nsmf_pdusession_build_update_sm_context,
                 source_ue, sess,
                 AMF_UPDATE_SM_CONTEXT_HANDOVER_REQUIRED, &param);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-
         ogs_pkbuf_free(param.n2smbuf);
+        if (r == OGS_OK)
+            smf_update_sent = true;
+        else
+            ogs_error("[%s:%d] Failed to send Handover Required "
+                    "to SMF [%d]", amf_ue->supi, sess->psi, r);
+    }
+
+    /* Advance the Next Hop only if an SMF reply can continue this procedure. */
+    if (!smf_update_sent) {
+        /* No request reached the target gNB. Drop its provisional context. */
+        source_ue_deassociate_target_ue(target_ue);
+        ran_ue_remove(target_ue);
+        OGS_ASN_CLEAR_DATA(&amf_ue->handover.container);
+        return;
     }
 
     /*
@@ -4097,10 +4072,10 @@ void ngap_handle_handover_request_ack(
                 amf_nsmf_pdusession_build_update_sm_context,
                 target_ue, sess,
                 AMF_UPDATE_SM_CONTEXT_HANDOVER_REQ_ACK, &param);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-
         ogs_pkbuf_free(param.n2smbuf);
+        if (r != OGS_OK)
+            ogs_error("[%s:%d] Failed to send Handover Request Acknowledge "
+                    "to SMF [%d]", amf_ue->supi, sess->psi, r);
     }
 }
 
@@ -4436,8 +4411,9 @@ void ngap_handle_handover_cancel(
                 OpenAPI_service_name_nsmf_pdusession, NULL,
                 amf_nsmf_pdusession_build_update_sm_context,
                 source_ue, sess, AMF_UPDATE_SM_CONTEXT_HANDOVER_CANCEL, &param);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        if (r != OGS_OK)
+            ogs_error("[%s:%d] Failed to send Handover Cancel "
+                    "to SMF [%d]", amf_ue->supi, sess->psi, r);
     }
 }
 
@@ -4745,6 +4721,25 @@ void ngap_handle_handover_notification(
         return;
     }
 
+    /*
+     * TS 38.413 10.4: once the target is being released (e.g. after
+     * HandoverCancel), a late HandoverNotify must not complete the handover
+     * and release the source UE context.
+     */
+    if (target_ue->ue_ctx_rel_action != NGAP_UE_CTX_REL_INVALID_ACTION) {
+        ogs_error("Target is being released [AMF_UE_NGAP_ID:%lld, "
+                "Action:%d]", (long long)amf_ue_ngap_id,
+                target_ue->ue_ctx_rel_action);
+        r = ngap_send_error_indication_with_diagnostics(
+                gnb, &target_ue->ran_ue_ngap_id, &target_ue->amf_ue_ngap_id,
+                NGAP_Cause_PR_protocol,
+                NGAP_CauseProtocol_message_not_compatible_with_receiver_state,
+                ogs_ngap_build_criticality_diagnostics(initiatingMessage, -1));
+        if (r != OGS_OK)
+            ogs_error("Failed to send Error Indication [%d]", r);
+        return;
+    }
+
     if (!UserLocationInformation) {
         ogs_error("No UserLocationInformation");
         r = ngap_send_error_indication(gnb, &target_ue->ran_ue_ngap_id, NULL,
@@ -4837,8 +4832,9 @@ void ngap_handle_handover_notification(
                 OpenAPI_service_name_nsmf_pdusession, NULL,
                 amf_nsmf_pdusession_build_update_sm_context,
                 source_ue, sess, AMF_UPDATE_SM_CONTEXT_HANDOVER_NOTIFY, &param);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        if (r != OGS_OK)
+            ogs_error("[%s:%d] Failed to send Handover Notify "
+                    "to SMF [%d]", amf_ue->supi, sess->psi, r);
     }
 
     /*
@@ -4983,6 +4979,120 @@ reject:
     r = ngap_send_ran_configuration_update_failure(gnb, group, cause);
     ogs_expect(r == OGS_OK);
     ogs_assert(r != OGS_ERROR);
+}
+
+void ngap_handle_amf_configuration_update_ack(
+        amf_gnb_t *gnb, ogs_ngap_message_t *message)
+{
+    char buf[OGS_ADDRSTRLEN];
+
+    NGAP_SuccessfulOutcome_t *SuccessfulOutcome = NULL;
+    NGAP_AMFConfigurationUpdateAcknowledge_t
+        *AMFConfigurationUpdateAcknowledge = NULL;
+
+    ogs_assert(gnb);
+    ogs_assert(gnb->sctp.sock);
+
+    ogs_assert(message);
+    SuccessfulOutcome = message->choice.successfulOutcome;
+    ogs_assert(SuccessfulOutcome);
+    AMFConfigurationUpdateAcknowledge =
+        SuccessfulOutcome->value.choice.AMFConfigurationUpdateAcknowledge;
+    ogs_assert(AMFConfigurationUpdateAcknowledge);
+
+    ogs_info("AMFConfigurationUpdateAcknowledge : IP[%s] GNB_ID[0x%x]",
+            OGS_ADDR(gnb->sctp.addr, buf), gnb->gnb_id);
+}
+
+void ngap_handle_amf_configuration_update_failure(
+        amf_gnb_t *gnb, ogs_ngap_message_t *message)
+{
+    char buf[OGS_ADDRSTRLEN];
+    int i;
+    long wait_sec = 0;
+
+    NGAP_UnsuccessfulOutcome_t *UnsuccessfulOutcome = NULL;
+    NGAP_AMFConfigurationUpdateFailure_t *AMFConfigurationUpdateFailure = NULL;
+
+    NGAP_AMFConfigurationUpdateFailureIEs_t *ie = NULL;
+    NGAP_Cause_t *Cause = NULL;
+    NGAP_TimeToWait_t *TimeToWait = NULL;
+
+    ogs_assert(gnb);
+    ogs_assert(gnb->sctp.sock);
+
+    ogs_assert(message);
+    UnsuccessfulOutcome = message->choice.unsuccessfulOutcome;
+    ogs_assert(UnsuccessfulOutcome);
+    AMFConfigurationUpdateFailure =
+        UnsuccessfulOutcome->value.choice.AMFConfigurationUpdateFailure;
+    ogs_assert(AMFConfigurationUpdateFailure);
+
+    ogs_warn("AMFConfigurationUpdateFailure");
+
+    for (i = 0; i < OGS_ASN_LIST_COUNT(
+                AMFConfigurationUpdateFailure->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(AMFConfigurationUpdateFailure->protocolIEs, i);
+        switch (ie->id) {
+        case NGAP_ProtocolIE_ID_id_Cause:
+            Cause = ie->value.choice.Cause;
+            break;
+        case NGAP_ProtocolIE_ID_id_TimeToWait:
+            TimeToWait = ie->value.choice.TimeToWait;
+            break;
+        default:
+            break;
+        }
+    }
+
+    ogs_warn("    IP[%s] GNB_ID[0x%x]",
+            OGS_ADDR(gnb->sctp.addr, buf), gnb->gnb_id);
+
+    if (!Cause) {
+        ogs_error("No Cause");
+        return;
+    }
+
+    ogs_warn("    Cause[Group:%d Cause:%d]",
+            Cause->present, (int)Cause->choice.radioNetwork);
+
+    if (TimeToWait) {
+        switch (*TimeToWait) {
+        case NGAP_TimeToWait_v1s:
+            wait_sec = 1;
+            break;
+        case NGAP_TimeToWait_v2s:
+            wait_sec = 2;
+            break;
+        case NGAP_TimeToWait_v5s:
+            wait_sec = 5;
+            break;
+        case NGAP_TimeToWait_v10s:
+            wait_sec = 10;
+            break;
+        case NGAP_TimeToWait_v20s:
+            wait_sec = 20;
+            break;
+        case NGAP_TimeToWait_v60s:
+            wait_sec = 60;
+            break;
+        default:
+            ogs_error("Invalid TimeToWait[%ld]", (long)*TimeToWait);
+            break;
+        }
+
+        if (wait_sec > 0) {
+            /* TS 38.413 8.7.3.3: if the Time to Wait IE is included,
+             * the AMF shall wait at least for the indicated time before
+             * reinitiating the AMF Configuration Update procedure
+             * towards the same NG-RAN node. ngap_send_amf_configuration_
+             * update() defers re-initiation until this deadline. */
+            gnb->amf_config_update_wait_until =
+                ogs_get_monotonic_time() + ogs_time_from_sec(wait_sec);
+            ogs_warn("    TimeToWait[%ld] : re-initiation deferred "
+                    "for %ld seconds", (long)*TimeToWait, wait_sec);
+        }
+    }
 }
 
 void ngap_handle_ng_reset(

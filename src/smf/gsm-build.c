@@ -827,6 +827,7 @@ void gsm_encode_qos_flow_description(
         smf_bearer_t *qos_flow, uint8_t qos_flow_description_code)
 {
     int num_of_param = 0;
+    bool gbr_flow = false;
 
     ogs_assert(qos_flow_description);
     ogs_assert(qos_flow);
@@ -844,7 +845,13 @@ void gsm_encode_qos_flow_description(
         qos_flow_description->param[num_of_param++].qos_index =
             qos_flow->qos.index;
 
-        if (qos_flow->qos.gbr.uplink) {
+        /*
+         * TS 23.501 5.7.2.5, TS 24.501 9.11.4.12: a non-GBR QoS flow has
+         * no GFBR or MFBR parameter.
+         */
+        gbr_flow = !ogs_qos_index_is_non_gbr(qos_flow->qos.index);
+
+        if (gbr_flow && qos_flow->qos.gbr.uplink) {
             qos_flow_description->param[num_of_param].identifier =
                 OGS_NAX_QOS_FLOW_PARAMETER_ID_GFBR_UPLINK;
             qos_flow_description->param[num_of_param].len =
@@ -854,7 +861,7 @@ void gsm_encode_qos_flow_description(
                 qos_flow->qos.gbr.uplink);
             num_of_param++;
         }
-        if (qos_flow->qos.gbr.downlink) {
+        if (gbr_flow && qos_flow->qos.gbr.downlink) {
             qos_flow_description->param[num_of_param].identifier =
                 OGS_NAX_QOS_FLOW_PARAMETER_ID_GFBR_DOWNLINK;
             qos_flow_description->param[num_of_param].len =
@@ -864,7 +871,7 @@ void gsm_encode_qos_flow_description(
                 qos_flow->qos.gbr.downlink);
             num_of_param++;
         }
-        if (qos_flow->qos.mbr.uplink) {
+        if (gbr_flow && qos_flow->qos.mbr.uplink) {
             qos_flow_description->param[num_of_param].identifier =
                 OGS_NAX_QOS_FLOW_PARAMETER_ID_MFBR_UPLINK;
             qos_flow_description->param[num_of_param].len =
@@ -874,7 +881,7 @@ void gsm_encode_qos_flow_description(
                 qos_flow->qos.mbr.uplink);
             num_of_param++;
         }
-        if (qos_flow->qos.mbr.downlink) {
+        if (gbr_flow && qos_flow->qos.mbr.downlink) {
             qos_flow_description->param[num_of_param].identifier =
                 OGS_NAX_QOS_FLOW_PARAMETER_ID_MFBR_DOWNLINK;
             qos_flow_description->param[num_of_param].len =

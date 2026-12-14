@@ -242,7 +242,9 @@ void mme_send_after_paging(mme_ue_t *mme_ue, bool failed)
             ogs_assert(r != OGS_ERROR);
         }
         break;
-    case MME_PAGING_TYPE_UPDATE_BEARER:
+    case MME_PAGING_TYPE_UPDATE_BEARER: {
+        ogs_gtp_xact_t *xact = NULL;
+
         bearer = mme_bearer_find_by_id(
                 OGS_POINTER_TO_UINT(mme_ue->paging.data));
         if (!bearer) {
@@ -250,23 +252,16 @@ void mme_send_after_paging(mme_ue_t *mme_ue, bool failed)
             goto cleanup;
         }
 
+        xact = mme_bearer_first_update_xact(bearer);
+        if (!xact) {
+            ogs_error("No Update Bearer transaction [EBI:%d]", bearer->ebi);
+            goto cleanup;
+        }
         if (failed == true) {
             ogs_assert(OGS_OK ==
                 mme_gtp_send_update_bearer_response(
-                    bearer, OGS_GTP2_CAUSE_UNABLE_TO_PAGE_UE));
+                    bearer, xact, OGS_GTP2_CAUSE_UNABLE_TO_PAGE_UE));
         } else {
-            ogs_gtp_xact_t *xact = NULL;
-
-            /* Get the first Entry */
-            ogs_list_for_each_entry(
-                    &bearer->update.xact_list, xact, to_update_node) {
-                break;
-            }
-            if (!xact) {
-                ogs_error("No GTP xact");
-                goto cleanup;
-            }
-
             /*
              * MME must wait for Modify Bearer Context Accept
              * before sending Update Bearer Response,
@@ -275,15 +270,12 @@ void mme_send_after_paging(mme_ue_t *mme_ue, bool failed)
             ogs_timer_start(xact->tm_peer,
                     ogs_local_conf()->time.message.gtp.t3_response_duration);
 
-            r = nas_eps_send_modify_bearer_context_request(bearer,
-                    (xact->update_flags &
-                        OGS_GTP_MODIFY_QOS_UPDATE) ? 1 : 0,
-                    (xact->update_flags &
-                        OGS_GTP_MODIFY_TFT_UPDATE) ? 1 : 0);
+            r = nas_eps_send_modify_bearer_context_request(bearer, xact);
             ogs_expect(r == OGS_OK);
             ogs_assert(r != OGS_ERROR);
         }
         break;
+    }
     case MME_PAGING_TYPE_DELETE_BEARER:
         bearer = mme_bearer_find_by_id(
                 OGS_POINTER_TO_UINT(mme_ue->paging.data));
@@ -459,8 +451,11 @@ void mme_send_tau_accept_and_check_release(enb_ue_t *enb_ue, mme_ue_t *mme_ue)
 
     r = nas_eps_send_tau_accept(mme_ue,
             mme_ue->tracking_area_update_accept_proc);
-    ogs_expect(r == OGS_OK);
-    ogs_assert(r != OGS_ERROR);
+    if (r != OGS_OK) {
+        ogs_error("[%s] Cannot send TAU Accept", mme_ue->imsi_bcd);
+        /* The normal S1 release below assumes that TAU Accept was sent. */
+        return;
+    }
 
     /*
      * TS 24.301 Ch5.5.3.3

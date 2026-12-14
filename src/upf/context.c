@@ -154,14 +154,20 @@ int upf_context_parse_config(void)
     ogs_yaml_iter_init(&root_iter, document);
     while (ogs_yaml_iter_next(&root_iter)) {
         const char *root_key = ogs_yaml_iter_key(&root_iter);
-        ogs_assert(root_key);
+        if (!root_key) {
+            ogs_error("Invalid top-level configuration key");
+            return OGS_ERROR;
+        }
         if ((!strcmp(root_key, "upf")) &&
             (idx++ == ogs_app()->config_section_id)) {
             ogs_yaml_iter_t upf_iter;
             ogs_yaml_iter_recurse(&root_iter, &upf_iter);
             while (ogs_yaml_iter_next(&upf_iter)) {
                 const char *upf_key = ogs_yaml_iter_key(&upf_iter);
-                ogs_assert(upf_key);
+                if (!upf_key) {
+                    ogs_error("Invalid key in upf");
+                    return OGS_ERROR;
+                }
                 if (!strcmp(upf_key, "gtpu")) {
                     /* handle config in gtp library */
                 } else if (!strcmp(upf_key, "pfcp")) {
@@ -313,7 +319,7 @@ upf_sess_t *upf_sess_find_by_ipv4(uint32_t addr)
         if (i == nbits)
             break;
 
-        if ((1 << bit) & be32toh(addr))
+        if ((1u << bit) & be32toh(addr))
             trie = trie->right;
         else
             trie = trie->left;
@@ -346,7 +352,7 @@ upf_sess_t *upf_sess_find_by_ipv6(uint32_t *addr6)
         if (i == OGS_IPV6_128_PREFIX_LEN)
             break;
 
-        if ((1 << bit) & be32toh(addr6[part]))
+        if ((1u << bit) & be32toh(addr6[part]))
             trie = trie->right;
         else
             trie = trie->left;
@@ -360,7 +366,7 @@ upf_sess_t *upf_sess_find_by_id(ogs_pool_id_t id)
 }
 
 upf_sess_t *upf_sess_add_by_message(
-        ogs_pfcp_message_t *message, bool *created)
+        ogs_pfcp_message_t *message, bool *created, uint8_t *cause_value)
 {
     upf_sess_t *sess = NULL;
     ogs_pfcp_f_seid_t f_seid;
@@ -370,13 +376,17 @@ upf_sess_t *upf_sess_add_by_message(
 
     ogs_assert(created);
     *created = false;
+    ogs_assert(cause_value);
+    *cause_value = OGS_PFCP_CAUSE_REQUEST_ACCEPTED;
 
     if (req->cp_f_seid.presence == 0) {
         ogs_error("No CP F-SEID");
+        *cause_value = OGS_PFCP_CAUSE_MANDATORY_IE_MISSING;
         return NULL;
     }
     if (ogs_pfcp_parse_f_seid(&f_seid, &req->cp_f_seid) == 0) {
         ogs_error("Invalid CP F-SEID");
+        *cause_value = OGS_PFCP_CAUSE_MANDATORY_IE_INCORRECT;
         return NULL;
     }
 
@@ -385,6 +395,7 @@ upf_sess_t *upf_sess_add_by_message(
         sess = upf_sess_add(&f_seid);
         if (!sess) {
             ogs_error("No Session Context");
+            *cause_value = OGS_PFCP_CAUSE_NO_RESOURCES_AVAILABLE;
             return NULL;
         }
         *created = true;
@@ -595,7 +606,7 @@ static void free_framed_route_from_trie(ogs_ipsubnet_t *route)
         to_free_tries[i] = trie;
 
         if (i == nbits ||
-            ((1 << bit) & be32toh(route->mask[part])) == 0) {
+            ((1u << bit) & be32toh(route->mask[part])) == 0) {
             (*trie)->sess = NULL;
             if ((*trie)->left || (*trie)->right)
                 free_from = i + 1;
@@ -603,7 +614,7 @@ static void free_framed_route_from_trie(ogs_ipsubnet_t *route)
             break;
         }
 
-        if ((1 << bit) & be32toh(route->sub[part])) {
+        if ((1u << bit) & be32toh(route->sub[part])) {
             if ((*trie)->left || (*trie)->sess)
                 free_from = i + 1;
             trie = &(*trie)->right;
@@ -638,12 +649,12 @@ static void add_framed_route_to_trie(ogs_ipsubnet_t *route, upf_sess_t *sess)
             *trie = ogs_calloc(1, sizeof(**trie));
 
         if (i == nbits ||
-            ((1 << bit) & be32toh(route->mask[part])) == 0) {
+            ((1u << bit) & be32toh(route->mask[part])) == 0) {
             (*trie)->sess = sess;
             break;
         }
 
-        if ((1 << bit) & be32toh(route->sub[part])) {
+        if ((1u << bit) & be32toh(route->sub[part])) {
             trie = &(*trie)->right;
         } else {
             trie = &(*trie)->left;
