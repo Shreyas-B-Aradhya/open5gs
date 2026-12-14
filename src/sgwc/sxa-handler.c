@@ -147,7 +147,7 @@ void sgwc_sxa_handle_session_establishment_response(
     int rv;
     uint8_t cause_value = 0;
 
-    ogs_pfcp_f_seid_t *up_f_seid = NULL;
+    ogs_pfcp_f_seid_t up_f_seid;
 
     int sgw_s5c_len;
     ogs_gtp2_f_teid_t sgw_s5c_teid;
@@ -180,7 +180,12 @@ void sgwc_sxa_handle_session_establishment_response(
     ogs_assert(create_session_request);
 
     s11_xact = ogs_gtp_xact_find_by_id(pfcp_xact->assoc_xact_id);
-    ogs_assert(s11_xact);
+    if (!s11_xact) {
+        ogs_error("GTP transaction(S11) has already been removed [%d]",
+                pfcp_xact->assoc_xact_id);
+        ogs_pfcp_xact_commit(pfcp_xact);
+        return;
+    }
 
     ogs_pfcp_xact_commit(pfcp_xact);
 
@@ -191,9 +196,14 @@ void sgwc_sxa_handle_session_establishment_response(
         cause_value = OGS_GTP2_CAUSE_CONTEXT_NOT_FOUND;
     }
 
+    memset(&up_f_seid, 0, sizeof(up_f_seid));
     if (pfcp_rsp->up_f_seid.presence == 0) {
         ogs_error("No UP F-SEID");
         cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
+    } else if (ogs_pfcp_parse_f_seid(
+                &up_f_seid, &pfcp_rsp->up_f_seid) == 0) {
+        ogs_error("Invalid UP F-SEID");
+        cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
     }
 
     if (pfcp_rsp->cause.presence) {
@@ -317,9 +327,7 @@ void sgwc_sxa_handle_session_establishment_response(
     ogs_assert(rv == OGS_OK);
 
     /* UP F-SEID */
-    up_f_seid = pfcp_rsp->up_f_seid.data;
-    ogs_assert(up_f_seid);
-    sess->sgwu_sxa_seid = be64toh(up_f_seid->seid);
+    sess->sgwu_sxa_seid = up_f_seid.seid;
 
     /* Receive Control Plane(UL) : PGW-S5C */
     pgw_s5c_teid = create_session_request->
@@ -345,32 +353,6 @@ void sgwc_sxa_handle_session_establishment_response(
         create_session_request->indication_flags.data &&
         create_session_request->indication_flags.len) {
         indication = create_session_request->indication_flags.data;
-    }
-
-    /*
-     * S1 handover with SGW relocation, TS 23.401 5.5.1.2.2 step 4:
-     * the MME relocates an existing PDN connection (the PGW S5/S8-C
-     * F-TEID carries the PGW's TEID and the bearers their PGW S5/S8-U
-     * F-TEID) without Operation Indication. The PGW is not contacted
-     * now: the S5 path is switched by the Modify Bearer Request that
-     * follows the Handover Notify (step 16). Answer the MME directly.
-     */
-    if (!(indication && indication->operation_indication) &&
-        pgw_s5c_teid->teid != 0 &&
-        create_session_request->bearer_contexts_to_be_created[0].presence &&
-        create_session_request->bearer_contexts_to_be_created[0].
-            s5_s8_u_sgw_f_teid.presence) {
-
-        sess->pgw_s5c_teid = be32toh(pgw_s5c_teid->teid);
-        sess->s1ho_s5_pending = true;
-
-        ogs_info("    S1 handover with SGW relocation: PGW_S5C_TEID[0x%x], "
-                "S5 left untouched until Modify Bearer",
-                sess->pgw_s5c_teid);
-
-        ogs_assert(OGS_OK ==
-            sgwc_gtp_send_create_session_response(sess, s11_xact));
-        return;
     }
 
     if (indication && indication->operation_indication) {
@@ -482,126 +464,6 @@ void sgwc_sxa_handle_session_establishment_response(
 
     rv = ogs_gtp_xact_commit(s5c_xact);
     ogs_expect(rv == OGS_OK);
-}
-
-/*
- * S1 handover with SGW relocation, TS 23.401 5.5.1.2.2 step 16a: the MME's
- * Modify Bearer Request (after Handover Notify) has updated the eNB side;
- * now switch the S5 path of every relocated session to this SGW. The
- * Modify Bearer Response goes to the MME once the PGW answered them all
- * (sgwc_s5c_handle_modify_bearer_response()).
- * Returns the number of S5 requests sent.
- */
-static int send_s1ho_s5_modify_bearer_requests(
-        sgwc_ue_t *sgwc_ue, ogs_gtp_xact_t *s11_xact)
-{
-    int rv, n = 0;
-    sgwc_sess_t *sess = NULL;
-
-    ogs_list_for_each(&sgwc_ue->sess_list, sess) {
-        int i, len;
-        ogs_gtp2_message_t send_message;
-        ogs_gtp2_modify_bearer_request_t *req =
-            &send_message.modify_bearer_request;
-        ogs_gtp2_f_teid_t sgw_s5c_teid;
-        ogs_gtp2_f_teid_t sgw_s5u_teid[OGS_BEARER_PER_UE];
-        int sgw_s5u_len[OGS_BEARER_PER_UE];
-        sgwc_bearer_t *bearer = NULL;
-        ogs_pkbuf_t *pkbuf = NULL;
-        ogs_gtp_xact_t *s5c_xact = NULL;
-
-        if (!sess->s1ho_s5_pending)
-            continue;
-        if (!sess->gnode) {
-            ogs_error("    S1HO: no PGW node for session");
-            continue;
-        }
-
-        memset(&send_message, 0, sizeof(ogs_gtp2_message_t));
-        send_message.h.type = OGS_GTP2_MODIFY_BEARER_REQUEST_TYPE;
-        send_message.h.teid = sess->pgw_s5c_teid;
-
-        /* Sender F-TEID: this SGW's S5-C */
-        memset(&sgw_s5c_teid, 0, sizeof(ogs_gtp2_f_teid_t));
-        sgw_s5c_teid.interface_type = OGS_GTP2_F_TEID_S5_S8_SGW_GTP_C;
-        sgw_s5c_teid.teid = htobe32(sess->sgw_s5c_teid);
-        rv = ogs_gtp2_sockaddr_to_f_teid(
-                ogs_gtp_self()->gtpc_addr, ogs_gtp_self()->gtpc_addr6,
-                &sgw_s5c_teid, &len);
-        if (rv != OGS_OK) {
-            ogs_error("    S1HO: no GTP-C address");
-            continue;
-        }
-        req->sender_f_teid_for_control_plane.presence = 1;
-        req->sender_f_teid_for_control_plane.data = &sgw_s5c_teid;
-        req->sender_f_teid_for_control_plane.len = len;
-
-        /* Per bearer: this SGW's S5-U F-TEID (same IE as path switch) */
-        i = 0;
-        ogs_list_for_each(&sess->bearer_list, bearer) {
-            sgwc_tunnel_t *dl_tunnel = sgwc_dl_tunnel_in_bearer(bearer);
-
-            if (i >= OGS_BEARER_PER_UE)
-                break;
-            if (!dl_tunnel ||
-                (!dl_tunnel->local_addr && !dl_tunnel->local_addr6))
-                continue;
-
-            memset(&sgw_s5u_teid[i], 0, sizeof(ogs_gtp2_f_teid_t));
-            sgw_s5u_teid[i].teid = htobe32(dl_tunnel->local_teid);
-            sgw_s5u_teid[i].interface_type = dl_tunnel->interface_type;
-            rv = ogs_gtp2_sockaddr_to_f_teid(
-                    dl_tunnel->local_addr, dl_tunnel->local_addr6,
-                    &sgw_s5u_teid[i], &sgw_s5u_len[i]);
-            if (rv != OGS_OK)
-                continue;
-
-            req->bearer_contexts_to_be_modified[i].presence = 1;
-            req->bearer_contexts_to_be_modified[i].eps_bearer_id.presence = 1;
-            req->bearer_contexts_to_be_modified[i].eps_bearer_id.u8 =
-                bearer->ebi;
-            req->bearer_contexts_to_be_modified[i].s4_u_sgsn_f_teid.presence =
-                1;
-            req->bearer_contexts_to_be_modified[i].s4_u_sgsn_f_teid.data =
-                &sgw_s5u_teid[i];
-            req->bearer_contexts_to_be_modified[i].s4_u_sgsn_f_teid.len =
-                sgw_s5u_len[i];
-            i++;
-        }
-
-        pkbuf = ogs_gtp2_build_msg(&send_message);
-        if (!pkbuf) {
-            ogs_error("ogs_gtp2_build_msg() failed");
-            continue;
-        }
-
-        s5c_xact = ogs_gtp_xact_local_create(
-                sess->gnode, &send_message.h, pkbuf, sess_timeout,
-                OGS_UINT_TO_POINTER(sess->id));
-        if (!s5c_xact) {
-            ogs_error("ogs_gtp_xact_local_create() failed");
-            continue;
-        }
-        s5c_xact->local_teid = sess->sgw_s5c_teid;
-        s5c_xact->modify_action = OGS_GTP_MODIFY_IN_S1_HANDOVER_SGW_RELOCATION;
-        /*
-         * Several S5 requests answer one S11 request: the S11 transaction
-         * is kept on the UE (ogs_gtp_xact_associate() is one-to-one).
-         */
-
-        rv = ogs_gtp_xact_commit(s5c_xact);
-        ogs_expect(rv == OGS_OK);
-
-        ogs_info("    S1HO: Modify Bearer Request to PGW (S5 path switch) "
-                "SGW_S5C_TEID[0x%x] PGW_S5C_TEID[0x%x] bearers[%d]",
-                sess->sgw_s5c_teid, sess->pgw_s5c_teid, i);
-        n++;
-    }
-
-    sgwc_ue->s1ho_s5_outstanding = n;
-    sgwc_ue->s1ho_s5_cause = OGS_GTP2_CAUSE_REQUEST_ACCEPTED;
-    sgwc_ue->s1ho_s11_xact_id = n ? s11_xact->id : OGS_INVALID_POOL_ID;
-    return n;
 }
 
 void sgwc_sxa_handle_session_modification_response(
@@ -754,6 +616,18 @@ void sgwc_sxa_handle_session_modification_response(
                             &tunnel->local_addr, &tunnel->local_addr6));
                     tunnel->local_teid = pdr->f_teid.teid;
                 }
+
+                /*
+                 * pfcp_cause_value is final at this point, so the tunnel
+                 * is marked as installed only if the UP function has
+                 * accepted every Created PDR.
+                 */
+                if (pfcp_cause_value == OGS_PFCP_CAUSE_REQUEST_ACCEPTED &&
+                    (tunnel->interface_type ==
+                        OGS_GTP2_F_TEID_SGW_GTP_U_FOR_DL_DATA_FORWARDING ||
+                     tunnel->interface_type ==
+                        OGS_GTP2_F_TEID_SGW_GTP_U_FOR_UL_DATA_FORWARDING))
+                    tunnel->indirect_data_forwarding_created = true;
             }
         }
 
@@ -785,29 +659,41 @@ void sgwc_sxa_handle_session_modification_response(
 
         } else if (flags & OGS_PFCP_MODIFY_CREATE) {
             s5c_xact = ogs_gtp_xact_find_by_id(pfcp_xact->assoc_xact_id);
-            ogs_assert(s5c_xact);
 
-            ogs_gtp_send_error_message(
-                    s5c_xact, sess ? sess->pgw_s5c_teid : 0,
-                    OGS_GTP2_CREATE_BEARER_RESPONSE_TYPE, cause_value);
+            if (s5c_xact) {
+                ogs_gtp_send_error_message(
+                        s5c_xact, sess ? sess->pgw_s5c_teid : 0,
+                        OGS_GTP2_CREATE_BEARER_RESPONSE_TYPE, cause_value);
+            } else {
+                ogs_error("GTP transaction(S5C) has already been removed [%d]",
+                        pfcp_xact->assoc_xact_id);
+            }
 
 
         } else if (flags & OGS_PFCP_MODIFY_ACTIVATE) {
             if (flags & OGS_PFCP_MODIFY_UL_ONLY) {
                 s11_xact = ogs_gtp_xact_find_by_id(pfcp_xact->assoc_xact_id);
-                ogs_assert(s11_xact);
 
-                ogs_gtp_send_error_message(
-                        s11_xact, sgwc_ue ? sgwc_ue->mme_s11_teid : 0,
-                        OGS_GTP2_CREATE_SESSION_RESPONSE_TYPE, cause_value);
+                if (s11_xact) {
+                    ogs_gtp_send_error_message(
+                            s11_xact, sgwc_ue ? sgwc_ue->mme_s11_teid : 0,
+                            OGS_GTP2_CREATE_SESSION_RESPONSE_TYPE, cause_value);
+                } else {
+                    ogs_error("GTP transaction(S11) has already been "
+                            "removed [%d]", pfcp_xact->assoc_xact_id);
+                }
 
             } else if (flags & OGS_PFCP_MODIFY_DL_ONLY) {
                 s11_xact = ogs_gtp_xact_find_by_id(pfcp_xact->assoc_xact_id);
-                ogs_assert(s11_xact);
 
-                ogs_gtp_send_error_message(
-                        s11_xact, sgwc_ue ? sgwc_ue->mme_s11_teid : 0,
-                        OGS_GTP2_MODIFY_BEARER_RESPONSE_TYPE, cause_value);
+                if (s11_xact) {
+                    ogs_gtp_send_error_message(
+                            s11_xact, sgwc_ue ? sgwc_ue->mme_s11_teid : 0,
+                            OGS_GTP2_MODIFY_BEARER_RESPONSE_TYPE, cause_value);
+                } else {
+                    ogs_error("GTP transaction(S11) has already been "
+                            "removed [%d]", pfcp_xact->assoc_xact_id);
+                }
             } else {
                 ogs_fatal("Invalid modify_flags[0x%llx]", (long long)flags);
                 ogs_assert_if_reached();
@@ -816,7 +702,12 @@ void sgwc_sxa_handle_session_modification_response(
             if (flags & OGS_PFCP_MODIFY_ERROR_INDICATION) {
                 /* It's faked method for receiving `bearer` context */
                 bearer = sgwc_bearer_find_by_id(pfcp_xact->assoc_xact_id);
-                ogs_assert(bearer);
+                if (!bearer) {
+                    ogs_error("Bearer has already been removed [%d]",
+                            pfcp_xact->assoc_xact_id);
+                    ogs_pfcp_xact_commit(pfcp_xact);
+                    return;
+                }
                 sgwc_ue = sgwc_ue_find_by_id(bearer->sgwc_ue_id);
                 ogs_assert(sgwc_ue);
 
@@ -871,15 +762,21 @@ void sgwc_sxa_handle_session_modification_response(
      */
     if (flags & OGS_PFCP_MODIFY_REMOVE) {
         if (flags & OGS_PFCP_MODIFY_INDIRECT) {
-            s11_xact = ogs_gtp_xact_find_by_id(pfcp_xact->assoc_xact_id);
-            ogs_assert(s11_xact);
+            uint32_t assoc_xact_id = pfcp_xact->assoc_xact_id;
+
+            s11_xact = ogs_gtp_xact_find_by_id(assoc_xact_id);
+            if (!s11_xact) {
+                ogs_warn("[PDR-TRACE] S11 transaction has already been "
+                        "removed [%u]; continue local indirect tunnel cleanup",
+                        pfcp_xact->assoc_xact_id);
+            }
 
             ogs_pfcp_xact_commit(pfcp_xact);
 
             ogs_assert(flags & OGS_PFCP_MODIFY_SESSION);
             if (SGWC_SESSION_SYNC_DONE(sgwc_ue,
                 OGS_PFCP_SESSION_MODIFICATION_REQUEST_TYPE, flags)) {
-
+                int removed_tunnel_count = 0;
                 sgwc_tunnel_t *tunnel = NULL, *next_tunnel = NULL;
                 ogs_gtp2_delete_indirect_data_forwarding_tunnel_response_t
                     *gtp_rsp = NULL;
@@ -892,10 +789,18 @@ void sgwc_sxa_handle_session_modification_response(
                             OGS_GTP2_F_TEID_SGW_GTP_U_FOR_DL_DATA_FORWARDING ||
                                 tunnel->interface_type ==
                             OGS_GTP2_F_TEID_SGW_GTP_U_FOR_UL_DATA_FORWARDING) {
+                                removed_tunnel_count++;
                                 sgwc_tunnel_remove(tunnel);
                             }
                         }
                     }
+                }
+
+                if (!s11_xact) {
+                    ogs_warn("S11 transaction has already been removed [%u]; "
+                            "reclaimed [%d] local indirect tunnels",
+                            assoc_xact_id, removed_tunnel_count);
+                    return;
                 }
 
                 gtp_rsp = &send_message.
@@ -966,7 +871,12 @@ void sgwc_sxa_handle_session_modification_response(
             ogs_gtp2_f_teid_t sgw_s1u_teid;
 
             s5c_xact = ogs_gtp_xact_find_by_id(pfcp_xact->assoc_xact_id);
-            ogs_assert(s5c_xact);
+            if (!s5c_xact) {
+                ogs_error("GTP transaction(S5C) has already been removed [%d]",
+                        pfcp_xact->assoc_xact_id);
+                ogs_pfcp_xact_commit(pfcp_xact);
+                return;
+            }
 
             ogs_pfcp_xact_commit(pfcp_xact);
 
@@ -1017,7 +927,12 @@ void sgwc_sxa_handle_session_modification_response(
             ogs_gtp2_f_teid_t sgw_s5u_teid, pgw_s5u_teid;
 
             s5c_xact = ogs_gtp_xact_find_by_id(pfcp_xact->assoc_xact_id);
-            ogs_assert(s5c_xact);
+            if (!s5c_xact) {
+                ogs_error("GTP transaction(S5C) has already been removed [%d]",
+                        pfcp_xact->assoc_xact_id);
+                ogs_pfcp_xact_commit(pfcp_xact);
+                return;
+            }
 
             ogs_pfcp_xact_commit(pfcp_xact);
 
@@ -1080,7 +995,12 @@ void sgwc_sxa_handle_session_modification_response(
 
         } else if (flags & OGS_PFCP_MODIFY_INDIRECT) {
             s11_xact = ogs_gtp_xact_find_by_id(pfcp_xact->assoc_xact_id);
-            ogs_assert(s11_xact);
+            if (!s11_xact) {
+                ogs_error("GTP transaction(S11) has already been removed [%d]",
+                        pfcp_xact->assoc_xact_id);
+                ogs_pfcp_xact_commit(pfcp_xact);
+                return;
+            }
 
             ogs_pfcp_xact_commit(pfcp_xact);
 
@@ -1213,7 +1133,12 @@ void sgwc_sxa_handle_session_modification_response(
         OGS_LIST(bearer_to_modify_list);
 
         s11_xact = ogs_gtp_xact_find_by_id(pfcp_xact->assoc_xact_id);
-        ogs_assert(s11_xact);
+        if (!s11_xact) {
+            ogs_error("GTP transaction(S11) has already been removed [%d]",
+                    pfcp_xact->assoc_xact_id);
+            ogs_pfcp_xact_commit(pfcp_xact);
+            return;
+        }
 
         ogs_list_copy(&bearer_to_modify_list,
                 &pfcp_xact->bearer_to_modify_list);
@@ -1306,14 +1231,7 @@ void sgwc_sxa_handle_session_modification_response(
                     indication = gtp_req->indication_flags.data;
                 }
 
-                /*
-                 * S1 handover with SGW relocation: the eNB side is updated,
-                 * now the S5 path (step 16a). The MBR Response follows the
-                 * PGW's answers.
-                 */
-                if (send_s1ho_s5_modify_bearer_requests(sgwc_ue, s11_xact)) {
-                    /* answered in sgwc_s5c_handle_modify_bearer_response() */
-                } else if (indication && indication->handover_indication) {
+                if (indication && indication->handover_indication) {
                     recv_message->h.type = OGS_GTP2_MODIFY_BEARER_REQUEST_TYPE;
                     recv_message->h.teid = sess->pgw_s5c_teid;
 
@@ -1427,7 +1345,11 @@ void sgwc_sxa_handle_session_modification_response(
         if (flags & OGS_PFCP_MODIFY_ERROR_INDICATION) {
             /* It's faked method for receiving `bearer` context */
             bearer = sgwc_bearer_find_by_id(pfcp_xact->assoc_xact_id);
-            ogs_assert(bearer);
+            if (!bearer) {
+                ogs_error("Bearer has already been removed [%d]",
+                        pfcp_xact->assoc_xact_id);
+                return;
+            }
 
             ogs_pfcp_xact_commit(pfcp_xact);
 
@@ -1499,6 +1421,7 @@ void sgwc_sxa_handle_session_deletion_response(
     int rv;
     uint8_t cause_value = 0;
     uint32_t teid = 0;
+    ogs_pool_id_t sess_id;
 
     sgwc_ue_t *sgwc_ue = NULL;
 
@@ -1512,8 +1435,12 @@ void sgwc_sxa_handle_session_deletion_response(
 
     cause_value = OGS_GTP2_CAUSE_REQUEST_ACCEPTED;
 
-    if (!sess) {
-        ogs_error("No Context");
+    /* A retry may reuse the local SEID before the deletion response arrives. */
+    sess_id = OGS_POINTER_TO_UINT(pfcp_xact->data);
+    if (!sess || sess->id != sess_id) {
+        ogs_error("No matching session for PFCP deletion response [ID:%d]",
+                sess_id);
+        sess = NULL;
         cause_value = OGS_GTP2_CAUSE_CONTEXT_NOT_FOUND;
     }
 
@@ -1627,15 +1554,12 @@ void sgwc_sxa_handle_session_report_request(
     ogs_pfcp_far_t *far = NULL;
 
     ogs_pfcp_report_type_t report_type;
-    uint8_t cause_value = 0;
     uint16_t pdr_id = 0;
 
     ogs_info("Session Report Request");
 
     ogs_assert(pfcp_xact);
     ogs_assert(pfcp_req);
-
-    cause_value = OGS_GTP2_CAUSE_REQUEST_ACCEPTED;
 
     /************************
      * Check Session Context
@@ -1644,66 +1568,76 @@ void sgwc_sxa_handle_session_report_request(
      ************************/
     if (!sess) {
         ogs_error("No Context");
-        cause_value = OGS_PFCP_CAUSE_SESSION_CONTEXT_NOT_FOUND;
-    }
-
-    if (pfcp_req->report_type.presence == 0) {
-        ogs_error("No Report Type");
-        cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
-    }
-
-    if (cause_value != OGS_GTP2_CAUSE_REQUEST_ACCEPTED) {
         ogs_pfcp_send_error_message(pfcp_xact, 0,
-                OGS_PFCP_SESSION_REPORT_RESPONSE_TYPE,
-                cause_value, 0);
-        return;
-    }
-
-    ogs_assert(sess);
-    sgwc_ue = sgwc_ue_find_by_id(sess->sgwc_ue_id);
-    ogs_assert(sgwc_ue);
-
-    if (!sgwc_ue->gnode) {
-        ogs_error("No SGWC-UE GTP Node");
-        ogs_pfcp_send_error_message(pfcp_xact, sess ? sess->sgwu_sxa_seid : 0,
                 OGS_PFCP_SESSION_REPORT_RESPONSE_TYPE,
                 OGS_PFCP_CAUSE_SESSION_CONTEXT_NOT_FOUND, 0);
         return;
     }
 
-    ogs_assert(OGS_OK ==
-        sgwc_pfcp_send_session_report_response(
-            pfcp_xact, sess, OGS_PFCP_CAUSE_REQUEST_ACCEPTED));
+    if (pfcp_req->report_type.presence == 0) {
+        ogs_error("No Report Type");
+        ogs_pfcp_send_error_message(pfcp_xact, sess->sgwu_sxa_seid,
+                OGS_PFCP_SESSION_REPORT_RESPONSE_TYPE,
+                OGS_PFCP_CAUSE_MANDATORY_IE_MISSING,
+                OGS_PFCP_REPORT_TYPE_TYPE);
+        return;
+    }
+
+    sgwc_ue = sgwc_ue_find_by_id(sess->sgwc_ue_id);
+    ogs_assert(sgwc_ue);
+
+    if (!sgwc_ue->gnode) {
+        ogs_error("No SGWC-UE GTP Node");
+        ogs_pfcp_send_error_message(pfcp_xact, sess->sgwu_sxa_seid,
+                OGS_PFCP_SESSION_REPORT_RESPONSE_TYPE,
+                OGS_PFCP_CAUSE_SESSION_CONTEXT_NOT_FOUND, 0);
+        return;
+    }
 
     report_type.value = pfcp_req->report_type.u8;
 
     if (report_type.downlink_data_report) {
         if (pfcp_req->downlink_data_report.presence == 0) {
             ogs_error("No Downlink Data Report");
+            ogs_pfcp_send_error_message(pfcp_xact, sess->sgwu_sxa_seid,
+                    OGS_PFCP_SESSION_REPORT_RESPONSE_TYPE,
+                    OGS_PFCP_CAUSE_CONDITIONAL_IE_MISSING,
+                    OGS_PFCP_DOWNLINK_DATA_REPORT_TYPE);
             return;
         }
 
         if (pfcp_req->downlink_data_report.pdr_id.presence == 0) {
+            /* TS 29.244 7.2.3.2: PDR ID inherits the group's condition. */
             ogs_error("No PDR-ID");
+            ogs_pfcp_send_error_message(pfcp_xact, sess->sgwu_sxa_seid,
+                    OGS_PFCP_SESSION_REPORT_RESPONSE_TYPE,
+                    OGS_PFCP_CAUSE_CONDITIONAL_IE_MISSING,
+                    OGS_PFCP_PDR_ID_TYPE);
             return;
         }
 
         pdr_id = pfcp_req->downlink_data_report.pdr_id.u16;
-
-        ogs_list_for_each(&sess->bearer_list, bearer) {
-            ogs_list_for_each(&bearer->tunnel_list, tunnel) {
-                ogs_assert(tunnel->pdr);
-                if (tunnel->pdr->id == pdr_id) {
-                    ogs_assert(OGS_OK ==
-                        sgwc_gtp_send_downlink_data_notification(
-                            OGS_GTP2_CAUSE_UNDEFINED_VALUE, bearer));
-                    return;
-                }
-            }
+        tunnel = sgwc_tunnel_find_by_pdr_id(sess, pdr_id);
+        if (!tunnel) {
+            ogs_error("Cannot find the PDR-ID[%d]", pdr_id);
+            ogs_pfcp_send_error_message(pfcp_xact, sess->sgwu_sxa_seid,
+                    OGS_PFCP_SESSION_REPORT_RESPONSE_TYPE,
+                    OGS_PFCP_CAUSE_MANDATORY_IE_INCORRECT,
+                    OGS_PFCP_PDR_ID_TYPE);
+            return;
         }
 
-        ogs_error("Cannot find the PDR-ID[%d]", pdr_id);
+        bearer = sgwc_bearer_find_by_id(tunnel->bearer_id);
+        ogs_assert(bearer);
+    }
 
+    ogs_assert(OGS_OK ==
+        sgwc_pfcp_send_session_report_response(
+            pfcp_xact, sess, OGS_PFCP_CAUSE_REQUEST_ACCEPTED));
+
+    if (report_type.downlink_data_report) {
+        ogs_assert(OGS_OK == sgwc_gtp_send_downlink_data_notification(
+                    OGS_GTP2_CAUSE_UNDEFINED_VALUE, bearer));
     } else if (report_type.error_indication_report) {
         far = ogs_pfcp_far_find_by_pfcp_session_report(
                 &sess->pfcp, &pfcp_req->error_indication_report);
@@ -1715,6 +1649,12 @@ void sgwc_sxa_handle_session_report_request(
             if (far->dst_if == OGS_PFCP_INTERFACE_ACCESS) {
                 ogs_warn("[%s] Error Indication from eNB", sgwc_ue->imsi_bcd);
                 ogs_list_for_each(&sgwc_ue->sess_list, sess) {
+                    if (ogs_list_count(&sess->bearer_list) == 0)
+                        ogs_fatal("No Bearer [imsi:%s sess_id:%d apn:%s "
+                                "sgw_s5c_teid:0x%x pgw_s5c_teid:0x%x]",
+                                sgwc_ue->imsi_bcd, sess->id,
+                                sess->session.name,
+                                sess->sgw_s5c_teid, sess->pgw_s5c_teid);
                     ogs_assert(ogs_list_count(&sess->bearer_list));
                     ogs_info("    sess_id=%d", sess->id);
                     ogs_assert(OGS_OK ==

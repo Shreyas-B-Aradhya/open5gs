@@ -29,7 +29,6 @@ extern "C" {
 int nas_eps_send_to_enb(mme_ue_t *mme_ue, ogs_pkbuf_t *pkbuf);
 int nas_eps_send_emm_to_esm(
     mme_ue_t *mme_ue, ogs_nas_esm_message_container_t *esm_message_container);
-int nas_eps_send_guti_reallocation_command(mme_ue_t *mme_ue);
 int nas_eps_send_to_downlink_nas_transport(
         enb_ue_t *enb_ue, ogs_pkbuf_t *pkbuf);
 
@@ -58,10 +57,13 @@ int nas_eps_send_activate_dedicated_bearer_context_request(
 void nas_eps_send_activate_all_dedicated_bearers(mme_bearer_t *default_bearer);
 int nas_eps_send_modify_bearer_context_request(
         mme_bearer_t *bearer, int qos_presence, int tft_presence);
-int nas_eps_send_deactivate_bearer_context_request(mme_bearer_t *bearer);
+int nas_eps_send_deactivate_bearer_context_request(
+        mme_bearer_t *bearer, ogs_nas_esm_cause_t esm_cause);
 int nas_eps_send_bearer_resource_allocation_reject(
         mme_ue_t *mme_ue, uint8_t pti, ogs_nas_esm_cause_t esm_cause);
 int nas_eps_send_bearer_resource_modification_reject(
+        mme_ue_t *mme_ue, uint8_t pti, ogs_nas_esm_cause_t esm_cause);
+int nas_eps_send_pdn_disconnect_reject(
         mme_ue_t *mme_ue, uint8_t pti, ogs_nas_esm_cause_t esm_cause);
 
 int nas_eps_send_tau_accept(

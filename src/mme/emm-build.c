@@ -50,10 +50,6 @@ ogs_pkbuf_t *emm_build_attach_accept(
     ogs_assert(esmbuf);
 
     memset(&message, 0, sizeof(message));
-    message.h.security_header_type =
-       OGS_NAS_SECURITY_HEADER_INTEGRITY_PROTECTED_AND_CIPHERED;
-    message.h.protocol_discriminator = OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM;
-
     message.emm.h.protocol_discriminator = OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM;
     message.emm.h.message_type = OGS_NAS_EPS_ATTACH_ACCEPT;
 
@@ -235,7 +231,11 @@ ogs_pkbuf_t *emm_build_attach_accept(
     } else {
         eps_network_feature_support->length = 1;
     }
+    if (ogs_global_conf()->parameter.no_ims == true) {
+    	eps_network_feature_support->ims_voice_over_ps_session_in_s1_mode = 0;
+    } else {
     eps_network_feature_support->ims_voice_over_ps_session_in_s1_mode = 1;
+    }
     eps_network_feature_support->extended_protocol_configuration_options = 1;
     if (mme_self()->emergency.dnn)
         eps_network_feature_support->emergency_bearer_services_in_s1_mode = 1;
@@ -261,7 +261,19 @@ ogs_pkbuf_t *emm_build_attach_accept(
         ogs_debug("    P-TMSI: 0x%08x", tmsi->tmsi);
     }
 
-    pkbuf = nas_eps_security_encode(mme_ue, &message);
+    attach_accept->presencemask |=
+        OGS_NAS_EPS_ATTACH_ACCEPT_NETWORK_POLICY_PRESENT;
+    attach_accept->network_policy.type =
+            OGS_NAS_EPS_ATTACH_ACCEPT_NETWORK_POLICY_TYPE >> 4;
+    if (ogs_global_conf()->parameter.allow_unsecured_redirection == true) {
+        attach_accept->network_policy.
+            unsecured_redirection_to_geran_not_allowed = 0;
+    } else {
+        attach_accept->network_policy.
+            unsecured_redirection_to_geran_not_allowed = 1;
+    }
+
+    pkbuf = ogs_nas_eps_plain_encode(&message);
     ogs_pkbuf_free(esmbuf);
 
     return pkbuf;
@@ -372,10 +384,6 @@ ogs_pkbuf_t *emm_build_security_mode_command(mme_ue_t *mme_ue)
     ogs_assert(mme_ue);
 
     memset(&message, 0, sizeof(message));
-    message.h.security_header_type =
-       OGS_NAS_SECURITY_HEADER_INTEGRITY_PROTECTED_AND_NEW_SECURITY_CONTEXT;
-    message.h.protocol_discriminator = OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM;
-
     message.emm.h.protocol_discriminator = OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM;
     message.emm.h.message_type = OGS_NAS_EPS_SECURITY_MODE_COMMAND;
 
@@ -482,7 +490,7 @@ ogs_pkbuf_t *emm_build_security_mode_command(mme_ue_t *mme_ue)
     ogs_kdf_nas_eps(OGS_KDF_NAS_ENC_ALG, mme_ue->selected_enc_algorithm,
             mme_ue->kasme, mme_ue->knas_enc);
 
-    return nas_eps_security_encode(mme_ue, &message);
+    return ogs_nas_eps_plain_encode(&message);
 }
 
 ogs_pkbuf_t *emm_build_detach_request(mme_ue_t *mme_ue)
@@ -492,17 +500,13 @@ ogs_pkbuf_t *emm_build_detach_request(mme_ue_t *mme_ue)
     ogs_assert(mme_ue);
 
     memset(&message, 0, sizeof(message));
-    message.h.security_header_type =
-        OGS_NAS_SECURITY_HEADER_INTEGRITY_PROTECTED_AND_CIPHERED;
-    message.h.protocol_discriminator = OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM;
-
     message.emm.h.protocol_discriminator = OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM;
     message.emm.h.message_type = OGS_NAS_EPS_DETACH_REQUEST;
 
     message.emm.detach_request_to_ue.detach_type.value =
         mme_ue->nas_eps.detach.value;
 
-    return nas_eps_security_encode(mme_ue, &message);
+    return ogs_nas_eps_plain_encode(&message);
 }
 
 ogs_pkbuf_t *emm_build_detach_accept(mme_ue_t *mme_ue)
@@ -542,10 +546,6 @@ ogs_pkbuf_t *emm_build_tau_accept(mme_ue_t *mme_ue)
     ogs_assert(mme_ue);
 
     memset(&message, 0, sizeof(message));
-    message.h.security_header_type =
-        OGS_NAS_SECURITY_HEADER_INTEGRITY_PROTECTED_AND_CIPHERED;
-    message.h.protocol_discriminator = OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM;
-
     message.emm.h.protocol_discriminator = OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM;
     message.emm.h.message_type = OGS_NAS_EPS_TRACKING_AREA_UPDATE_ACCEPT;
 
@@ -680,12 +680,29 @@ ogs_pkbuf_t *emm_build_tau_accept(mme_ue_t *mme_ue)
     } else {
         tau_accept->eps_network_feature_support.length = 1;
     }
-    tau_accept->eps_network_feature_support.
-        ims_voice_over_ps_session_in_s1_mode = 1;
+    if (ogs_global_conf()->parameter.no_ims == true) {
+    	tau_accept->eps_network_feature_support.
+        	ims_voice_over_ps_session_in_s1_mode = 0;
+    } else {
+        tau_accept->eps_network_feature_support.
+                ims_voice_over_ps_session_in_s1_mode = 1;
+    }
     tau_accept->eps_network_feature_support.
         extended_protocol_configuration_options = 1;
 
-    return nas_eps_security_encode(mme_ue, &message);
+    tau_accept->presencemask |=
+        OGS_NAS_EPS_TRACKING_AREA_UPDATE_ACCEPT_NETWORK_POLICY_PRESENT;
+    tau_accept->network_policy.type =
+        OGS_NAS_EPS_TRACKING_AREA_UPDATE_ACCEPT_NETWORK_POLICY_TYPE >> 4;
+    if (ogs_global_conf()->parameter.allow_unsecured_redirection == true) {
+        tau_accept->network_policy.
+            unsecured_redirection_to_geran_not_allowed = 0;
+    } else {
+        tau_accept->network_policy.
+            unsecured_redirection_to_geran_not_allowed = 1;
+    }
+
+    return ogs_nas_eps_plain_encode(&message);
 }
 
 ogs_pkbuf_t *emm_build_tau_reject(
@@ -771,56 +788,14 @@ ogs_pkbuf_t *emm_build_downlink_nas_transport(
     message.emm.h.protocol_discriminator = OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM;
     message.emm.h.message_type = OGS_NAS_EPS_DOWNLINK_NAS_TRANSPORT;
 
-    nas_message_container->length = length;
-    memcpy(nas_message_container->buffer, buffer, length);
-
-    return nas_eps_security_encode(mme_ue, &message);
-}
-
-/*
- * GUTI Reallocation Command (TS 24.301 5.4.1): a GUTI of this MME, e.g.
- * after an inter-MME S1 handover within the same tracking area, where the
- * UE performs no TAU and would otherwise keep the source MME's GUTI.
- */
-ogs_pkbuf_t *emm_build_guti_reallocation_command(mme_ue_t *mme_ue)
-{
-    int served_tai_index;
-    ogs_nas_eps_message_t message;
-    ogs_nas_eps_guti_reallocation_command_t *cmd =
-        &message.emm.guti_reallocation_command;
-    ogs_nas_eps_mobile_identity_t *nas_guti = &cmd->guti;
-
-    ogs_assert(mme_ue);
-    if (!MME_NEXT_GUTI_IS_AVAILABLE(mme_ue)) {
-        ogs_error("[%s] No GUTI allocated", mme_ue->imsi_bcd);
+    if (length > sizeof(nas_message_container->buffer)) {
+        ogs_error("NAS message container too long [%d], max [%d]",
+                length, (int)sizeof(nas_message_container->buffer));
         return NULL;
     }
 
-    memset(&message, 0, sizeof(message));
-    message.h.security_header_type =
-        OGS_NAS_SECURITY_HEADER_INTEGRITY_PROTECTED_AND_CIPHERED;
-    message.h.protocol_discriminator = OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM;
-    message.emm.h.protocol_discriminator = OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM;
-    message.emm.h.message_type = OGS_NAS_EPS_GUTI_REALLOCATION_COMMAND;
-
-    nas_guti->length = sizeof(ogs_nas_eps_mobile_identity_guti_t);
-    nas_guti->guti.odd_even = OGS_NAS_MOBILE_IDENTITY_EVEN;
-    nas_guti->guti.type = OGS_NAS_EPS_MOBILE_IDENTITY_GUTI;
-    nas_guti->guti.nas_plmn_id = mme_ue->next.guti.nas_plmn_id;
-    nas_guti->guti.mme_gid = mme_ue->next.guti.mme_gid;
-    nas_guti->guti.mme_code = mme_ue->next.guti.mme_code;
-    nas_guti->guti.m_tmsi = mme_ue->next.guti.m_tmsi;
-
-    /* TAI list of this MME for the UE's tracking area */
-    served_tai_index = mme_find_served_tai(&mme_ue->tai);
-    if (served_tai_index >= 0 &&
-        served_tai_index < OGS_MAX_NUM_OF_SUPPORTED_TA &&
-        ogs_nas_tai_list_build(&cmd->tai_list,
-            &mme_self()->served_tai[served_tai_index].list0,
-            &mme_self()->served_tai[served_tai_index].list1,
-            &mme_self()->served_tai[served_tai_index].list2) == OGS_OK)
-        cmd->presencemask |=
-            OGS_NAS_EPS_GUTI_REALLOCATION_COMMAND_TAI_LIST_PRESENT;
+    nas_message_container->length = length;
+    memcpy(nas_message_container->buffer, buffer, length);
 
     return nas_eps_security_encode(mme_ue, &message);
 }

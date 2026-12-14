@@ -149,6 +149,7 @@ void sgwu_pfcp_state_associated(ogs_fsm_t *s, sgwu_event_t *e)
     ogs_pfcp_message_t *message = NULL;
 
     sgwu_sess_t *sess = NULL;
+    bool created;
 
     ogs_assert(s);
     ogs_assert(e);
@@ -184,8 +185,24 @@ void sgwu_pfcp_state_associated(ogs_fsm_t *s, sgwu_event_t *e)
         xact = ogs_pfcp_xact_find_by_id(e->pfcp_xact_id);
         ogs_assert(xact);
 
-        if (message->h.seid_presence && message->h.seid != 0)
+        if (message->h.seid_presence && message->h.seid != 0) {
             sess = sgwu_sess_find_by_sgwu_sxa_seid(message->h.seid);
+            /*
+             * A session belongs to the PFCP node that established it.
+             * A request for that SEID from any other node is treated
+             * as if the session did not exist, so the handlers reply
+             * with Session context not found (Cause 65).
+             */
+            if (sess && sess->pfcp_node != node) {
+                ogs_error("PFCP-Node mismatch: SGWU-SEID[0x%lx] type [%d] "
+                        "from %s", (long)message->h.seid, message->h.type,
+                        ogs_sockaddr_to_string_static(node->addr_list));
+                ogs_error("    owner %s",
+                        ogs_sockaddr_to_string_static(
+                            sess->pfcp_node->addr_list));
+                sess = NULL;
+            }
+        }
 
         switch (message->h.type) {
         case OGS_PFCP_HEARTBEAT_REQUEST_TYPE:
@@ -257,11 +274,11 @@ void sgwu_pfcp_state_associated(ogs_fsm_t *s, sgwu_event_t *e)
                     &message->pfcp_association_setup_response);
             break;
         case OGS_PFCP_SESSION_ESTABLISHMENT_REQUEST_TYPE:
-            sess = sgwu_sess_add_by_message(message);
+            sess = sgwu_sess_add_by_message(message, &created);
             if (sess)
                 OGS_SETUP_PFCP_NODE(sess, node);
-            sgwu_sxa_handle_session_establishment_request(
-                sess, xact, &message->pfcp_session_establishment_request);
+            sgwu_sxa_handle_session_establishment_request(sess, created,
+                    xact, &message->pfcp_session_establishment_request);
             break;
         case OGS_PFCP_SESSION_MODIFICATION_REQUEST_TYPE:
             sgwu_sxa_handle_session_modification_request(
@@ -300,6 +317,18 @@ void sgwu_pfcp_state_associated(ogs_fsm_t *s, sgwu_event_t *e)
     case SGWU_EVT_SXA_NO_HEARTBEAT:
         ogs_warn("No Heartbeat from SGW-C %s",
                 ogs_sockaddr_to_string_static(node->addr_list));
+        /*
+         * Issue #4877
+         *
+         * Unlike the UPF, the sessions are kept here, although
+         * TS 23.007 16.1A.3 requires the SGW-U to delete them.
+         *
+         * The SGW-C keeps its sessions on heartbeat failure. If only
+         * the SGW-U deleted them, the SGW-C would keep using sessions
+         * that no longer exist after the association is set up again.
+         *
+         * This should be done together with the SGW-C.
+         */
         OGS_FSM_TRAN(s, sgwu_pfcp_state_will_associate);
         break;
     default:

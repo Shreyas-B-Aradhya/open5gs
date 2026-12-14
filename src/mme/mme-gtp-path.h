@@ -29,23 +29,16 @@ extern "C" {
 int mme_gtp_open(void);
 void mme_gtp_close(void);
 
+/* OGS_OK may mean the CSR was deferred until MME_EVENT_DNS_RESOLVED
+ * (DNS-based selection); no GTP transaction is guaranteed on return. */
 int mme_gtp_send_create_session_request(
+        enb_ue_t *enb_ue, mme_sess_t *sess, int create_action);
+/* Bypasses DNS-based gateway selection (used once selection is done) */
+int mme_gtp_send_create_session_request_now(
         enb_ue_t *enb_ue, mme_sess_t *sess, int create_action);
 int mme_gtp_send_modify_bearer_request(
         enb_ue_t *enb_ue, mme_ue_t *mme_ue,
         int uli_presence, int modify_action);
-void mme_gtp_send_s10_echo_requests(void);
-int mme_gtp_send_relocation_cancel_request(mme_ue_t *mme_ue);
-int mme_gtp_send_forward_relocation_complete_notification(
-        enb_ue_t *target_ue, mme_ue_t *mme_ue);
-int mme_gtp_send_forward_access_context_notification(
-        enb_ue_t *source_ue, mme_ue_t *mme_ue,
-        const uint8_t *container, int container_len);
-int mme_gtp_send_forward_relocation_request(
-        enb_ue_t *source_ue, mme_ue_t *mme_ue, mme_s10_peer_t *peer,
-        ogs_gtp2_target_identification_t *target,
-        ogs_gtp2_f_cause_t *s1ap_cause,
-        const uint8_t *container, uint16_t container_len);
 int mme_gtp_send_delete_session_request(
         enb_ue_t *enb_ue, sgw_ue_t *sgw_ue, mme_sess_t *sess, int action);
 void mme_gtp_send_delete_all_sessions(

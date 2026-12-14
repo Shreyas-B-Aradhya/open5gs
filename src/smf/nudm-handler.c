@@ -28,6 +28,7 @@ bool smf_nudm_sdm_handle_get(smf_sess_t *sess, ogs_sbi_stream_t *stream,
     uint8_t cause_value = 0;
     smf_ue_t *smf_ue = NULL;
     ogs_pkbuf_t *n1smbuf = NULL;
+    char requested_sd[sizeof("ffffff")];
 
     OpenAPI_session_management_subscription_data_t
         *SessionManagementSubscriptionData = NULL;
@@ -58,18 +59,59 @@ bool smf_nudm_sdm_handle_get(smf_sess_t *sess, ogs_sbi_stream_t *stream,
         goto cleanup;
     }
 
+    /*
+     * TS 29.503, Table 6.1.3.8.3.1-1: a query without SD matches all
+     * slices with the requested SST. Select this session's S-NSSAI
+     * before reading the DNN configuration.
+     */
+    ogs_snprintf(requested_sd, sizeof(requested_sd),
+            "%06x", sess->s_nssai.sd.v);
     OpenAPI_list_for_each(recvmsg->SessionManagementSubscriptionDataList, node)
     {
-        SessionManagementSubscriptionData = node->data;
+        OpenAPI_session_management_subscription_data_t *item = node->data;
 
-        /* currently supported to parse only first element of the array */
+        if (!item || !item->single_nssai)
+            continue;
+        if (item->single_nssai->sst != sess->s_nssai.sst)
+            continue;
+
+        if (item->single_nssai->sd) {
+            if (ogs_strcasecmp(item->single_nssai->sd, requested_sd) != 0)
+                continue;
+        } else if (sess->s_nssai.sd.v != OGS_S_NSSAI_NO_SD_VALUE) {
+            continue;
+        }
+
+        SessionManagementSubscriptionData = item;
         break;
     }
-    
+
     if (!SessionManagementSubscriptionData) {
-        strerror = ogs_msprintf("[%s:%d] No SessionManagementSubscriptionData",
-                smf_ue->supi, sess->psi);
-        goto cleanup;
+        strerror = ogs_msprintf("[%s:%d] No SM subscription data for "
+                "S-NSSAI[SST:%d SD:0x%s]", smf_ue->supi, sess->psi,
+                sess->s_nssai.sst, requested_sd);
+        ogs_assert(strerror);
+        ogs_error("%s", strerror);
+
+        /* The response may also be filtered by DNN, so it only tells us
+         * that the subscription does not cover this session request. */
+        if (HOME_ROUTED_ROAMING_IN_HSMF(sess)) {
+            smf_sbi_send_pdu_session_create_error(stream,
+                    OGS_SBI_HTTP_STATUS_FORBIDDEN,
+                    OGS_SBI_APP_ERRNO_SUBSCRIPTION_DENIED,
+                    OGS_5GSM_CAUSE_REQUESTED_SERVICE_OPTION_NOT_SUBSCRIBED,
+                    strerror, NULL, NULL);
+        } else {
+            n1smbuf = gsm_build_pdu_session_establishment_reject(sess,
+                    OGS_5GSM_CAUSE_REQUESTED_SERVICE_OPTION_NOT_SUBSCRIBED);
+            ogs_assert(n1smbuf);
+            smf_sbi_send_sm_context_create_error(stream,
+                    OGS_SBI_HTTP_STATUS_FORBIDDEN,
+                    OGS_SBI_APP_ERRNO_SUBSCRIPTION_DENIED,
+                    strerror, NULL, n1smbuf);
+        }
+        ogs_free(strerror);
+        return false;
     }
 
     dnnConfigurationList =
@@ -190,24 +232,34 @@ bool smf_nudm_sdm_handle_get(smf_sess_t *sess, ogs_sbi_stream_t *stream,
                     sess->session.qos.arp.priority_level =
                             _5gQoSProfile->arp->priority_level;
                     if (_5gQoSProfile->arp->preempt_cap ==
-                            OpenAPI_preemption_capability_MAY_PREEMPT)
+                            OpenAPI_preemption_capability_MAY_PREEMPT) {
                         sess->session.qos.arp.pre_emption_capability =
                             OGS_5GC_PRE_EMPTION_ENABLED;
-                    else if (_5gQoSProfile->arp->preempt_cap ==
-                            OpenAPI_preemption_capability_NOT_PREEMPT)
+                    } else if (_5gQoSProfile->arp->preempt_cap ==
+                            OpenAPI_preemption_capability_NOT_PREEMPT) {
                         sess->session.qos.arp.pre_emption_capability =
                             OGS_5GC_PRE_EMPTION_DISABLED;
-                    ogs_assert(sess->session.qos.arp.pre_emption_capability);
+                    } else {
+                        ogs_error("[%s:%d] Invalid ARP preemptCap [%d]",
+                                smf_ue->supi, sess->psi,
+                                _5gQoSProfile->arp->preempt_cap);
+                        continue;
+                    }
 
                     if (_5gQoSProfile->arp->preempt_vuln ==
-                            OpenAPI_preemption_vulnerability_PREEMPTABLE)
+                            OpenAPI_preemption_vulnerability_PREEMPTABLE) {
                         sess->session.qos.arp.pre_emption_vulnerability =
                             OGS_5GC_PRE_EMPTION_ENABLED;
-                    else if (_5gQoSProfile->arp->preempt_vuln ==
-                            OpenAPI_preemption_vulnerability_NOT_PREEMPTABLE)
+                    } else if (_5gQoSProfile->arp->preempt_vuln ==
+                            OpenAPI_preemption_vulnerability_NOT_PREEMPTABLE) {
                         sess->session.qos.arp.pre_emption_vulnerability =
                             OGS_5GC_PRE_EMPTION_DISABLED;
-                    ogs_assert(sess->session.qos.arp.pre_emption_vulnerability);
+                    } else {
+                        ogs_error("[%s:%d] Invalid ARP preemptVuln [%d]",
+                                smf_ue->supi, sess->psi,
+                                _5gQoSProfile->arp->preempt_vuln);
+                        continue;
+                    }
                 }
             }
 
@@ -246,6 +298,13 @@ bool smf_nudm_sdm_handle_get(smf_sess_t *sess, ogs_sbi_stream_t *stream,
                 }
             }
 
+            /*
+             * Framed routes from the UDM (TS 29.503 ipv4FrameRouteList /
+             * ipv6FrameRouteList, plain CIDR). This is the 5GC way; the EPC
+             * PGW-C gets the same data from the PCRF over Gx instead - see
+             * src/smf/gx-handler.c and the comment on ogs_session_t in
+             * lib/proto/types.h.
+             */
             ipv4FrameRouteList = dnnConfiguration->ipv4_frame_route_list;
             if (ipv4FrameRouteList) {
                 int i;
@@ -360,7 +419,7 @@ bool smf_nudm_sdm_handle_get(smf_sess_t *sess, ogs_sbi_stream_t *stream,
     ogs_assert(cause_value == OGS_PFCP_CAUSE_REQUEST_ACCEPTED);
 
 
-    r = smf_sbi_discover_and_send(OGS_SBI_SERVICE_TYPE_NUDM_SDM, NULL,
+    r = smf_sbi_discover_and_send(OpenAPI_service_name_nudm_sdm, NULL,
             smf_nudm_sdm_build_subscription, sess, stream, 0,
             (char *)OGS_SBI_RESOURCE_NAME_SM_DATA);
     ogs_expect(r == OGS_OK);
@@ -468,11 +527,13 @@ bool smf_nudm_sdm_handle_subscription(smf_sess_t *sess, ogs_sbi_stream_t *stream
      * If NOT Home-Routed Roaming,
      * Send HTTP_STATUS_CREATED(/nsmf-pdusession/v1/sm-context) to the AMF
      *********************************************************************/
-    if (!HOME_ROUTED_ROAMING_IN_HSMF(sess))
+    if (!HOME_ROUTED_ROAMING_IN_HSMF(sess)) {
         smf_sbi_send_sm_context_created_data(sess, stream);
+        stream = NULL;
+    }
 
     r = smf_sbi_discover_and_send(
-            OGS_SBI_SERVICE_TYPE_NPCF_SMPOLICYCONTROL, NULL,
+            OpenAPI_service_name_npcf_smpolicycontrol, NULL,
             smf_npcf_smpolicycontrol_build_create, sess, stream, 0, NULL);
     ogs_expect(r == OGS_OK);
     ogs_assert(r != OGS_ERROR);

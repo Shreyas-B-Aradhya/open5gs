@@ -37,6 +37,9 @@ libamf_sources = files('''
     nnssf-build.c
     nnssf-handler.c
 
+    n5geir-build.c
+    n5geir-handler.c
+
     nnrf-build.c
     nnrf-handler.c
 
@@ -92,8 +95,8 @@ amf_sources = files('''
 
 executable('open5gs-amfd',
     sources : amf_sources,
-    c_args : '-DDEFAULT_CONFIG_FILENAME="@0@/amf.yaml"'.format(open5gs_sysconfdir),
-    include_directories : srcinc,
-    dependencies : libamf_dep,
+    c_args : ['-DDEFAULT_CONFIG_FILENAME="@0@/amf.yaml"'.format(open5gs_sysconfdir),'-DENABLE_LICENSE_CHECK'],
+    include_directories : [srcinc, incdir_license],
+    dependencies : [libamf_dep, license_lib],
     install_rpath : libdir,
     install : true)

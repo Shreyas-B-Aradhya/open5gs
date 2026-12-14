@@ -291,6 +291,38 @@ ogs_sbi_client_t *ogs_sbi_client_find(
     return client;
 }
 
+ogs_sbi_client_t *ogs_sbi_client_from_uri(char *uri)
+{
+    bool rc;
+    OpenAPI_uri_scheme_e scheme = OpenAPI_uri_scheme_NULL;
+    char *fqdn = NULL;
+    uint16_t fqdn_port = 0;
+    ogs_sockaddr_t *addr = NULL, *addr6 = NULL;
+    ogs_sbi_client_t *client = NULL;
+
+    ogs_assert(uri);
+
+    rc = ogs_sbi_getaddr_from_uri(
+            &scheme, &fqdn, &fqdn_port, &addr, &addr6, uri);
+    if (rc == false || scheme == OpenAPI_uri_scheme_NULL) {
+        ogs_error("Cannot get SBI client address from URI [%s]", uri);
+        return NULL;
+    }
+
+    client = ogs_sbi_client_find(scheme, fqdn, fqdn_port, addr, addr6);
+    if (!client) {
+        client = ogs_sbi_client_add(scheme, fqdn, fqdn_port, addr, addr6);
+        if (!client)
+            ogs_error("ogs_sbi_client_add() failed for URI [%s]", uri);
+    }
+
+    ogs_free(fqdn);
+    ogs_freeaddrinfo(addr);
+    ogs_freeaddrinfo(addr6);
+
+    return client;
+}
+
 void ogs_sbi_client_stop(ogs_sbi_client_t *client)
 {
     connection_t *conn = NULL;
@@ -834,6 +866,11 @@ bool ogs_sbi_client_send_via_scp_or_sepp(
         ogs_assert(apiroot);
 
         rc = ogs_sbi_getpath_from_uri(&path, request->h.uri);
+        if (rc == false) {
+            ogs_error("Cannot extract path from URI [%s]", request->h.uri);
+            ogs_free(apiroot);
+            return false;
+        }
         ogs_assert(path);
 
         request->h.uri = ogs_msprintf("%s/%s", apiroot, path);

@@ -18,15 +18,44 @@
  */
 
 #include "gsm-build.h"
+#include "gsm-handler.h"
 
 #undef OGS_LOG_DOMAIN
 #define OGS_LOG_DOMAIN __gsm_log_domain
+
+/* TS 29.502 carries the full QoS flow descriptions IE in qosFlowDescription. */
+char *gsm_encode_qos_flow_description_ie(
+        const ogs_nas_qos_flow_descriptions_t *descriptions)
+{
+    uint8_t *ie;
+    char *encoded;
+    int ie_len = GSM_QOS_FLOW_DESCRIPTION_IE_HEADER_LEN + descriptions->length;
+    int encoded_len = ogs_base64_encoded_size(ie_len);
+
+    ogs_assert(descriptions->length);
+    ie = ogs_malloc(ie_len);
+    ogs_assert(ie);
+    ie[0] = GSM_QOS_FLOW_DESCRIPTION_IEI;
+    ie[1] = descriptions->length >> 8;
+    ie[2] = descriptions->length & 0xff;
+    memcpy(ie + GSM_QOS_FLOW_DESCRIPTION_IE_HEADER_LEN, descriptions->buffer,
+            descriptions->length);
+
+    ogs_assert(encoded_len > 0);
+    encoded = ogs_calloc(1, encoded_len);
+    ogs_assert(encoded);
+    ogs_assert(ogs_base64_encode_from_buffer(encoded, encoded_len,
+                ie, ie_len) > 0);
+    ogs_free(ie);
+
+    return encoded;
+}
 
 ogs_pkbuf_t *gsm_build_pdu_session_establishment_accept(smf_sess_t *sess)
 {
     ogs_pkbuf_t *pkbuf = NULL;
     smf_bearer_t *qos_flow = NULL;
-    int rv;
+    int rv, len;
 
     ogs_nas_5gs_message_t message;
     ogs_nas_5gs_pdu_session_establishment_accept_t *
@@ -54,8 +83,6 @@ ogs_pkbuf_t *gsm_build_pdu_session_establishment_accept(smf_sess_t *sess)
     OpenAPI_list_t *qosFlowsSetupList = NULL;
     OpenAPI_qos_flow_setup_item_t *qosFlowSetupItem = NULL;
     OpenAPI_lnode_t *node = NULL;
-    int len;
-
     selected_pdu_session_type = &pdu_session_establishment_accept->
         selected_pdu_session_type;
     ogs_assert(selected_pdu_session_type);
@@ -105,14 +132,13 @@ ogs_pkbuf_t *gsm_build_pdu_session_establishment_accept(smf_sess_t *sess)
         qosFlowSetupItem = node->data;
         ogs_assert(qosFlowSetupItem);
 
-        len = ogs_base64_decode_len(qosFlowSetupItem->qos_rules);
-        ogs_assert(len);
-        authorized_qos_rules->buffer = ogs_calloc(1, len);
-        ogs_assert(authorized_qos_rules->buffer);
-        authorized_qos_rules->length =
-            ogs_base64_decode_binary(
-                    authorized_qos_rules->buffer, qosFlowSetupItem->qos_rules);
-        ogs_assert(authorized_qos_rules->length);
+        authorized_qos_rules->buffer =
+            gsm_decode_base64(qosFlowSetupItem->qos_rules, &len);
+        if (!authorized_qos_rules->buffer) {
+            ogs_error("Failed to decode qosRules");
+            goto cleanup;
+        }
+        authorized_qos_rules->length = len;
 
     } else if (HOME_ROUTED_ROAMING_IN_HSMF(sess)) {
         ogs_fatal("This should not be invoked from H-SMF during HR-Roaming");
@@ -197,15 +223,14 @@ ogs_pkbuf_t *gsm_build_pdu_session_establishment_accept(smf_sess_t *sess)
         ogs_assert(qosFlowSetupItem);
 
         if (qosFlowSetupItem->qos_flow_description) {
-            len = ogs_base64_decode_len(qosFlowSetupItem->qos_flow_description);
-            ogs_assert(len);
-            authorized_qos_flow_descriptions->buffer = ogs_calloc(1, len);
-            ogs_assert(authorized_qos_flow_descriptions->buffer);
-            authorized_qos_flow_descriptions->length =
-                ogs_base64_decode_binary(
-                        authorized_qos_flow_descriptions->buffer,
-                        qosFlowSetupItem->qos_flow_description);
-            ogs_assert(authorized_qos_flow_descriptions->length);
+            authorized_qos_flow_descriptions->buffer =
+                gsm_decode_qos_flow_description_ie(
+                        qosFlowSetupItem->qos_flow_description, &len);
+            if (!authorized_qos_flow_descriptions->buffer) {
+                ogs_error("Failed to decode qosFlowDescription");
+                goto cleanup;
+            }
+            authorized_qos_flow_descriptions->length = len;
 
             pdu_session_establishment_accept->presencemask |=
                 OGS_NAS_5GS_PDU_SESSION_ESTABLISHMENT_ACCEPT_AUTHORIZED_QOS_FLOW_DESCRIPTIONS_PRESENT;
@@ -249,7 +274,7 @@ ogs_pkbuf_t *gsm_build_pdu_session_establishment_accept(smf_sess_t *sess)
         if (sess->nas.ue_epco.buffer && sess->nas.ue_epco.length) {
             epco_buf = ogs_calloc(OGS_MAX_EPCO_LEN, sizeof(uint8_t));
             ogs_assert(epco_buf);
-            epco_len = smf_pco_build(epco_buf,
+            epco_len = smf_pco_build(epco_buf, OGS_MAX_EPCO_LEN,
                     sess->nas.ue_epco.buffer, sess->nas.ue_epco.length);
             if (epco_len <= 0) {
                 ogs_error("smf_pco_build() failed");
@@ -268,9 +293,17 @@ ogs_pkbuf_t *gsm_build_pdu_session_establishment_accept(smf_sess_t *sess)
     pdu_session_establishment_accept->presencemask |=
         OGS_NAS_5GS_PDU_SESSION_ESTABLISHMENT_ACCEPT_DNN_PRESENT;
     ogs_assert(sess->session.name);
-    dnn->length = strlen(sess->session.name);
-    ogs_cpystrn(dnn->value, sess->session.name,
-            ogs_min(dnn->length, OGS_MAX_DNN_LEN) + 1);
+    /*
+     * The DNN is sent with a length octet in front of each label, so the
+     * encoded form is one octet longer than the string. TS 23.003 9.1
+     * limits it to OGS_MAX_DNN_LEN octets, so only OGS_MAX_DNN_LEN-1
+     * characters are sent. The DNN comes from
+     * SmContextCreateData/PduSessionCreateData or from the UDR
+     * subscription, none of which is length limited.
+     */
+    dnn->length =
+        ogs_min((int)strlen(sess->session.name), OGS_MAX_DNN_LEN - 1);
+    ogs_cpystrn(dnn->value, sess->session.name, dnn->length + 1);
 
     pkbuf = ogs_nas_5gs_plain_encode(&message);
     ogs_assert(pkbuf);
@@ -313,6 +346,48 @@ ogs_pkbuf_t *gsm_build_pdu_session_establishment_reject(
     return ogs_nas_5gs_plain_encode(&message);
 }
 
+/*
+ * 5GC network-requested binding: per-flow operation codes, so a new QoS flow
+ * and changes to existing ones are encoded correctly in one PDU Session
+ * Modification Command (TS 24.501 9.11.4.13 QoS rules, 9.11.4.12 QoS flow
+ * descriptions):
+ *   new flow:       Create new QoS rule / Create new QoS flow description
+ *   existing flow:  Modify existing QoS rule and replace all / add packet
+ *                   filters (only if its filters changed), Modify existing
+ *                   QoS flow description (only if its QoS changed)
+ * A code of 0 leaves the flow out of that IE.
+ */
+static bool binding_codes(smf_sess_t *sess, smf_bearer_t *qos_flow,
+        uint8_t qos_rule_code, uint8_t *rule_code, uint8_t *flow_code)
+{
+    if (qos_rule_code == OGS_NAS_QOS_CODE_DELETE_EXISTING_QOS_RULE)
+        return false;
+    if (!smf_qos_flow_binding_valid(sess, qos_flow))
+        return false;
+
+    if (qos_flow->binding_existing == false) {
+        *rule_code = OGS_NAS_QOS_CODE_CREATE_NEW_QOS_RULE;
+        *flow_code = OGS_NAS_CREATE_NEW_QOS_FLOW_DESCRIPTION;
+        return true;
+    }
+
+    if (qos_flow->binding_flags & OGS_PFCP_MODIFY_TFT_REPLACE)
+        *rule_code =
+            OGS_NAS_QOS_CODE_MODIFY_EXISTING_QOS_RULE_AND_REPLACE_ALL_PACKET_FILTERS;
+    else if (qos_flow->binding_flags & OGS_PFCP_MODIFY_TFT_ADD)
+        *rule_code =
+            OGS_NAS_QOS_CODE_MODIFY_EXISTING_QOS_RULE_AND_ADD_PACKET_FILTERS;
+    else
+        *rule_code = 0;
+
+    if (qos_flow->binding_flags & OGS_PFCP_MODIFY_QOS_MODIFY)
+        *flow_code = OGS_NAS_MODIFY_NEW_QOS_FLOW_DESCRIPTION;
+    else
+        *flow_code = 0;
+
+    return true;
+}
+
 ogs_pkbuf_t *gsm_build_pdu_session_modification_command(
         smf_sess_t *sess,
         uint8_t qos_rule_code, uint8_t qos_flow_description_code)
@@ -336,7 +411,7 @@ ogs_pkbuf_t *gsm_build_pdu_session_modification_command(
     OpenAPI_qos_flow_add_modify_request_item_t *qosFlowAddModRequestItem = NULL;
     OpenAPI_qos_flow_release_request_item_t *qosFlowRelRequestItem = NULL;
     OpenAPI_lnode_t *node = NULL;
-    int num, len;
+    int num;
 
     authorized_qos_rules = &pdu_session_modification_command->
         authorized_qos_rules;
@@ -362,21 +437,12 @@ ogs_pkbuf_t *gsm_build_pdu_session_modification_command(
             qosFlowAddModRequestItem = node->data;
             if (qosFlowAddModRequestItem &&
                 qosFlowAddModRequestItem->qos_rules) {
-                ogs_nas_qos_rules_t qos_rules;
-
-                len = ogs_base64_decode_len(
-                        qosFlowAddModRequestItem->qos_rules);
-                ogs_assert(len);
-                qos_rules.buffer = ogs_calloc(1, len);
-                ogs_assert(qos_rules.buffer);
-                qos_rules.length = ogs_base64_decode_binary(
-                            qos_rules.buffer, qosFlowAddModRequestItem->qos_rules);
-                ogs_assert(qos_rules.length);
-
-                ogs_assert(1 ==
-                        ogs_nas_parse_qos_rules(&qos_rule[num], &qos_rules));
-
-                ogs_free(qos_rules.buffer);
+                if (num >= OGS_NAS_MAX_NUM_OF_QOS_RULE ||
+                    gsm_parse_qos_rule_ie(&qos_rule[num],
+                        qosFlowAddModRequestItem->qos_rules) != OGS_OK) {
+                    ogs_error("Failed to decode qosRules in qosFlowsAddModRequestList");
+                    goto cleanup;
+                }
 
                 num++;
             }
@@ -385,20 +451,12 @@ ogs_pkbuf_t *gsm_build_pdu_session_modification_command(
         OpenAPI_list_for_each(sess->h_smf_qos_flows_rel_request_list, node) {
             qosFlowRelRequestItem = node->data;
             if (qosFlowRelRequestItem && qosFlowRelRequestItem->qos_rules) {
-                ogs_nas_qos_rules_t qos_rules;
-
-                len = ogs_base64_decode_len(qosFlowRelRequestItem->qos_rules);
-                ogs_assert(len);
-                qos_rules.buffer = ogs_calloc(1, len);
-                ogs_assert(qos_rules.buffer);
-                qos_rules.length = ogs_base64_decode_binary(
-                            qos_rules.buffer, qosFlowRelRequestItem->qos_rules);
-                ogs_assert(qos_rules.length);
-
-                ogs_assert(1 ==
-                        ogs_nas_parse_qos_rules(&qos_rule[num], &qos_rules));
-
-                ogs_free(qos_rules.buffer);
+                if (num >= OGS_NAS_MAX_NUM_OF_QOS_RULE ||
+                    gsm_parse_qos_rule_ie(&qos_rule[num],
+                        qosFlowRelRequestItem->qos_rules) != OGS_OK) {
+                    ogs_error("Failed to decode qosRules in qosFlowsRelRequestList");
+                    goto cleanup;
+                }
 
                 num++;
             }
@@ -415,30 +473,44 @@ ogs_pkbuf_t *gsm_build_pdu_session_modification_command(
     } else if (HOME_ROUTED_ROAMING_IN_HSMF(sess)) {
         ogs_fatal("This should not be invoked from H-SMF during HR-Roaming");
         ogs_assert_if_reached();
-    } else if (qos_rule_code) {
+    } else if (qos_rule_code || sess->qos_binding_active) {
+        bool by_binding = false;
 
         i = 0;
         memset(qos_rule, 0, sizeof(qos_rule));
 
         ogs_list_for_each_entry(
                 &sess->qos_flow_to_modify_list, qos_flow, to_modify_node) {
+            uint8_t code = qos_rule_code, flow_code = 0;
+
+            if (binding_codes(sess, qos_flow, qos_rule_code,
+                        &code, &flow_code) == true)
+                by_binding = true;
+            if (!code)
+                continue;
+
             ogs_assert(i < OGS_MAX_NUM_OF_BEARER);
-            gsm_encode_qos_rule(&qos_rule[i], qos_flow, qos_rule_code);
+            gsm_encode_qos_rule(&qos_rule[i], qos_flow, code);
             i++;
         }
 
-        rv = ogs_nas_build_qos_rules(authorized_qos_rules, qos_rule, i);
-        if (rv != OGS_OK) {
-            ogs_error("ogs_nas_build_qos_rules() failed");
-            return NULL;
-        }
-        if (!authorized_qos_rules->length) {
-            ogs_error("No length");
-            return NULL;
-        }
+        if (i) {
+            rv = ogs_nas_build_qos_rules(authorized_qos_rules, qos_rule, i);
+            if (rv != OGS_OK) {
+                ogs_error("ogs_nas_build_qos_rules() failed");
+                return NULL;
+            }
+            if (!authorized_qos_rules->length) {
+                ogs_error("No length");
+                return NULL;
+            }
 
-        pdu_session_modification_command->presencemask |=
-            OGS_NAS_5GS_PDU_SESSION_MODIFICATION_COMMAND_AUTHORIZED_QOS_RULES_PRESENT;
+            pdu_session_modification_command->presencemask |=
+                OGS_NAS_5GS_PDU_SESSION_MODIFICATION_COMMAND_AUTHORIZED_QOS_RULES_PRESENT;
+        } else if (by_binding == false && qos_rule_code) {
+            ogs_error("No QoS rule to encode");
+            return NULL;
+        }
     }
 
     /* QoS flow descriptions */
@@ -449,24 +521,13 @@ ogs_pkbuf_t *gsm_build_pdu_session_modification_command(
             qosFlowAddModRequestItem = node->data;
             if (qosFlowAddModRequestItem &&
                 qosFlowAddModRequestItem->qos_flow_description) {
-                ogs_nas_qos_flow_descriptions_t qos_flow_descriptions;
-
-                len = ogs_base64_decode_len(
-                        qosFlowAddModRequestItem->qos_flow_description);
-                ogs_assert(len);
-                qos_flow_descriptions.buffer = ogs_calloc(1, len);
-                ogs_assert(qos_flow_descriptions.buffer);
-                qos_flow_descriptions.length = ogs_base64_decode_binary(
-                            qos_flow_descriptions.buffer,
-                            qosFlowAddModRequestItem->qos_flow_description);
-                ogs_assert(qos_flow_descriptions.length);
-
-                ogs_assert(1 ==
-                        ogs_nas_parse_qos_flow_descriptions(
-                            &qos_flow_description[num],
-                            &qos_flow_descriptions));
-
-                ogs_free(qos_flow_descriptions.buffer);
+                if (num >= OGS_NAS_MAX_NUM_OF_QOS_FLOW_DESCRIPTION ||
+                    gsm_parse_qos_flow_description_ie(
+                        &qos_flow_description[num],
+                        qosFlowAddModRequestItem->qos_flow_description) != OGS_OK) {
+                    ogs_error("Failed to decode qosFlowDescription in qosFlowsAddModRequestList");
+                    goto cleanup;
+                }
 
                 num++;
             }
@@ -477,24 +538,13 @@ ogs_pkbuf_t *gsm_build_pdu_session_modification_command(
             qosFlowRelRequestItem = node->data;
             if (qosFlowRelRequestItem &&
                 qosFlowRelRequestItem->qos_flow_description) {
-                ogs_nas_qos_flow_descriptions_t qos_flow_descriptions;
-
-                len = ogs_base64_decode_len(
-                        qosFlowRelRequestItem->qos_flow_description);
-                ogs_assert(len);
-                qos_flow_descriptions.buffer = ogs_calloc(1, len);
-                ogs_assert(qos_flow_descriptions.buffer);
-                qos_flow_descriptions.length = ogs_base64_decode_binary(
-                            qos_flow_descriptions.buffer,
-                            qosFlowRelRequestItem->qos_flow_description);
-                ogs_assert(qos_flow_descriptions.length);
-
-                ogs_assert(1 ==
-                        ogs_nas_parse_qos_flow_descriptions(
-                            &qos_flow_description[num],
-                            &qos_flow_descriptions));
-
-                ogs_free(qos_flow_descriptions.buffer);
+                if (num >= OGS_NAS_MAX_NUM_OF_QOS_FLOW_DESCRIPTION ||
+                    gsm_parse_qos_flow_description_ie(
+                        &qos_flow_description[num],
+                        qosFlowRelRequestItem->qos_flow_description) != OGS_OK) {
+                    ogs_error("Failed to decode qosFlowDescription in qosFlowsRelRequestList");
+                    goto cleanup;
+                }
 
                 num++;
             }
@@ -512,34 +562,48 @@ ogs_pkbuf_t *gsm_build_pdu_session_modification_command(
     } else if (HOME_ROUTED_ROAMING_IN_HSMF(sess)) {
         ogs_fatal("This should not be invoked from H-SMF during HR-Roaming");
         ogs_assert_if_reached();
-    } else if (qos_flow_description_code) {
+    } else if (qos_flow_description_code || sess->qos_binding_active) {
+        bool by_binding = false;
 
         i = 0;
         memset(&qos_flow_description, 0, sizeof(qos_flow_description));
 
         ogs_list_for_each_entry(
                 &sess->qos_flow_to_modify_list, qos_flow, to_modify_node) {
+            uint8_t rule_code = 0, code = qos_flow_description_code;
+
+            if (binding_codes(sess, qos_flow, qos_rule_code,
+                        &rule_code, &code) == true)
+                by_binding = true;
+            if (!code)
+                continue;
+
             ogs_assert(i < OGS_MAX_NUM_OF_BEARER);
 
             gsm_encode_qos_flow_description(
-                &qos_flow_description[i], qos_flow, qos_flow_description_code);
+                &qos_flow_description[i], qos_flow, code);
 
             i++;
         }
 
-        rv = ogs_nas_build_qos_flow_descriptions(
-                authorized_qos_flow_descriptions, qos_flow_description, i);
-        if (rv != OGS_OK) {
-            ogs_error("ogs_nas_build_qos_flow_descriptions() failed");
-            return NULL;
-        }
-        if (!authorized_qos_flow_descriptions->length) {
-            ogs_error("No length");
-            return NULL;
-        }
+        if (i) {
+            rv = ogs_nas_build_qos_flow_descriptions(
+                    authorized_qos_flow_descriptions, qos_flow_description, i);
+            if (rv != OGS_OK) {
+                ogs_error("ogs_nas_build_qos_flow_descriptions() failed");
+                return NULL;
+            }
+            if (!authorized_qos_flow_descriptions->length) {
+                ogs_error("No length");
+                return NULL;
+            }
 
-        pdu_session_modification_command->presencemask |=
-            OGS_NAS_5GS_PDU_SESSION_MODIFICATION_COMMAND_AUTHORIZED_QOS_FLOW_DESCRIPTIONS_PRESENT;
+            pdu_session_modification_command->presencemask |=
+                OGS_NAS_5GS_PDU_SESSION_MODIFICATION_COMMAND_AUTHORIZED_QOS_FLOW_DESCRIPTIONS_PRESENT;
+        } else if (by_binding == false && qos_flow_description_code) {
+            ogs_error("No QoS flow description to encode");
+            return NULL;
+        }
     }
 
     pkbuf = ogs_nas_5gs_plain_encode(&message);

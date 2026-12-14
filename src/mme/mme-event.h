@@ -52,9 +52,9 @@ typedef enum {
     MME_EVENT_SGSAP_LO_CONNREFUSED,
 
     MME_EVENT_GN_MESSAGE,
-    MME_EVENT_S10_MESSAGE,
-    MME_EVENT_S10_TIMER,
     MME_EVENT_GN_TIMER,
+
+    MME_EVENT_DNS_RESOLVED,
 
     MAX_NUM_OF_MME_EVENT,
 
@@ -92,18 +92,20 @@ typedef struct mme_event_s {
     ogs_gtp_node_t *gnode;
 
     uint8_t nas_type;
+    int mac_failed;
     int create_action;
     ogs_nas_eps_message_t *nas_message;
 
     ogs_diam_s6a_message_t *s6a_message;
-
     ogs_diam_s13_message_t *s13_message;
+    uint32_t eir_check_id;
 
     mme_vlr_t *vlr;
     ogs_pool_id_t enb_id;
     ogs_pool_id_t enb_ue_id;
     ogs_pool_id_t sgw_ue_id;
     ogs_pool_id_t mme_ue_id;
+    ogs_pool_id_t sess_id;
     ogs_pool_id_t bearer_id;
     ogs_pool_id_t gtp_xact_id;
 

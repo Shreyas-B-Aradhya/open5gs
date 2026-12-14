@@ -71,8 +71,9 @@ type_list["Short MAC"]["encode"] = \
 type_list["Access point name"]["decode"] = \
 "    {\n" \
 "        char apn[OGS_MAX_APN_LEN+1];\n" \
-"        access_point_name->length = ogs_fqdn_parse(apn, access_point_name->apn, ogs_min(access_point_name->length, OGS_MAX_APN_LEN));\n" \
-"        if (access_point_name->length > 0) {\n" \
+"        int parsed = ogs_fqdn_parse(apn, access_point_name->apn, ogs_min(access_point_name->length, OGS_MAX_APN_LEN));\n" \
+"        if (parsed > 0) {\n" \
+"            access_point_name->length = parsed;\n" \
 "            ogs_cpystrn(access_point_name->apn, apn, ogs_min(access_point_name->length, OGS_MAX_APN_LEN)+1);\n" \
 "        } else {\n" \
 "            ogs_error(\"UE not APN setting\");\n" \
@@ -80,5 +81,14 @@ type_list["Access point name"]["decode"] = \
 "    }\n\n"
 
 type_list["Access point name"]["encode"] = \
-"    target.length = ogs_fqdn_build(target.apn, access_point_name->apn, access_point_name->length);\n" \
+"    {\n" \
+"        int encoded = ogs_fqdn_build(target.apn, sizeof(target.apn),\n" \
+"                access_point_name->apn, access_point_name->length);\n" \
+"        if (encoded < 0) {\n" \
+"            ogs_error(\"ACCESS_POINT_NAME too long [length:%d]\",\n" \
+"                    access_point_name->length);\n" \
+"            return -1;\n" \
+"        }\n" \
+"        target.length = encoded;\n" \
+"    }\n" \
 "    size = target.length + sizeof(target.length);\n\n"

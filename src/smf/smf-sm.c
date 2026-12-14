@@ -49,10 +49,103 @@ void smf_state_final(ogs_fsm_t *s, smf_event_t *e)
     ogs_assert(s);
 }
 
+/* TS 29.502 5.2.2.2.1 and 5.2.2.7.1: release an established
+ * session's N4 resources before processing the colliding initial Create. */
+static bool defer_session_create(ogs_sbi_message_t *message,
+        ogs_sbi_stream_t *stream, bool resumed)
+{
+    OpenAPI_sm_context_create_data_t *sm = message->SmContextCreateData;
+    OpenAPI_pdu_session_create_data_t *pdu = message->PduSessionCreateData;
+    OpenAPI_request_type_e type;
+    bool ma_request;
+    char *supi;
+    int psi;
+    ogs_event_t *create;
+    smf_ue_t *ue;
+    smf_sess_t *sess;
+    smf_event_t release = { 0 };
+
+    if (message->h.resource.component[1])
+        return false;
+
+    if (sm && sm->is_pdu_session_id) {
+        supi = sm->supi;
+        psi = sm->pdu_session_id;
+        type = sm->request_type;
+        ma_request = sm->is_ma_request_ind && sm->ma_request_ind;
+    } else if (pdu && pdu->is_pdu_session_id) {
+        supi = pdu->supi;
+        psi = pdu->pdu_session_id;
+        type = pdu->request_type;
+        ma_request = pdu->is_ma_request_ind && pdu->ma_request_ind;
+    } else
+        return false;
+
+    if (!supi || !*supi || !ogs_pdu_session_id_is_valid(psi))
+        return false;
+
+    ue = smf_ue_find_by_supi(supi);
+    sess = ue ? smf_sess_find_by_psi(ue, psi) : NULL;
+    if (!sess)
+        return false;
+
+    if (sess->replacement_create || resumed) {
+        /* Another Create arrived for this SUPI/PSI while we were waiting. */
+        if (sm)
+            smf_sbi_send_sm_context_create_error(stream,
+                    OGS_SBI_HTTP_STATUS_CONFLICT, OGS_SBI_APP_ERRNO_NULL,
+                    "Overlapping PDU session creation", NULL, NULL);
+        else
+            smf_sbi_send_pdu_session_create_error(stream,
+                    OGS_SBI_HTTP_STATUS_CONFLICT, OGS_SBI_APP_ERRNO_NULL,
+                    OGS_5GSM_CAUSE_NETWORK_FAILURE,
+                    "Overlapping PDU session creation", NULL, NULL);
+        return true;
+    }
+
+    if (type != OpenAPI_request_type_INITIAL_REQUEST ||
+        (ma_request && (sm ? sm->an_type : pdu->an_type) != sess->an_type) ||
+        !OGS_FSM_CHECK(&sess->sm, smf_gsm_state_operational) ||
+        !sess->pfcp_node || !sess->upf_n4_seid ||
+        !OGS_FSM_CHECK(&sess->pfcp_node->sm, smf_pfcp_state_associated))
+        return false;
+
+    create = ogs_event_new(OGS_EVENT_SBI_SERVER);
+    /* Move the parsed body. Its headers are valid while the stream lives. */
+    create->sbi.message = ogs_memdup(message, sizeof(*message));
+    if (!create->sbi.message) {
+        ogs_event_free(create);
+        ogs_expect(ogs_sbi_server_send_error(stream,
+                    OGS_SBI_HTTP_STATUS_SERVICE_UNAVAILABLE, NULL,
+                    "Cannot save PDU session creation", NULL, NULL));
+        return true;
+    }
+    create->sbi.data = OGS_UINT_TO_POINTER(ogs_sbi_id_from_stream(stream));
+    sess->replacement_create = create;
+    memset(message, 0, sizeof(*message));
+
+    /*
+     * Let the session FSM release the old session, as for any other
+     * PFCP delete trigger. The operational state moves it to
+     * smf_gsm_state_wait_pfcp_deletion(), whose entry sends the Delete.
+     *
+     * Dispatch synchronously instead of smf_trigger_session_release().
+     * A queued event could find the session in another state, which
+     * would ignore it and leave the held Create waiting forever.
+     */
+    release.h.id = SMF_EVT_SESSION_RELEASE;
+    release.sess_id = sess->id;
+    release.h.sbi.state = OGS_PFCP_DELETE_TRIGGER_SESSION_REPLACEMENT;
+    ogs_fsm_dispatch(&sess->sm, &release);
+
+    return true;
+}
+
 void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
 {
     int rv;
     const char *api_version = NULL;
+    int service_name_id = OpenAPI_service_name_NULL;
 
     ogs_pkbuf_t *recvbuf = NULL;
     smf_sess_t *sess = NULL;
@@ -340,7 +433,12 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
         ogs_assert(gx_message);
 
         sess = smf_sess_find_by_id(e->sess_id);
-        ogs_assert(sess);
+        if (!sess) {
+            ogs_error("Gx message for removed session [%d]", e->sess_id);
+            OGS_SESSION_DATA_FREE(&gx_message->session_data);
+            ogs_free(gx_message);
+            break;
+        }
 
         switch(gx_message->cmd_code) {
         case OGS_DIAM_GX_CMD_CODE_CREDIT_CONTROL:
@@ -375,7 +473,11 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
         ogs_assert(gy_message);
 
         sess = smf_sess_find_by_id(e->sess_id);
-        ogs_assert(sess);
+        if (!sess) {
+            ogs_error("Gy message for removed session [%d]", e->sess_id);
+            ogs_free(gy_message);
+            break;
+        }
 
         switch(gy_message->cmd_code) {
         case OGS_DIAM_GY_CMD_CODE_CREDIT_CONTROL:
@@ -397,7 +499,11 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
         s6b_message = e->s6b_message;
         ogs_assert(s6b_message);
         sess = smf_sess_find_by_id(e->sess_id);
-        ogs_assert(sess);
+        if (!sess) {
+            ogs_error("S6b message for removed session [%d]", e->sess_id);
+            ogs_free(s6b_message);
+            break;
+        }
 
         switch(s6b_message->cmd_code) {
         case OGS_DIAM_S6B_CMD_AUTHENTICATION_AUTHORIZATION:
@@ -423,10 +529,29 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
         ogs_assert(OGS_FSM_STATE(&pfcp_node->sm));
 
         rv = ogs_pfcp_xact_receive(pfcp_node, &pfcp_message->h, &pfcp_xact);
-        if (rv != OGS_OK) {
-            ogs_pkbuf_free(recvbuf);
-            ogs_pfcp_message_free(pfcp_message);
-            break;
+        if (rv != OGS_OK)
+            goto n4_message_done;
+
+        /* Complete the outstanding replacement even if the node has since
+         * lost its association, or the UPF no longer knows the SEID. */
+        if (pfcp_xact->delete_trigger ==
+                OGS_PFCP_DELETE_TRIGGER_SESSION_REPLACEMENT) {
+            uint8_t cause = 0;
+            if (pfcp_message->h.type ==
+                    OGS_PFCP_SESSION_DELETION_RESPONSE_TYPE &&
+                pfcp_message->pfcp_session_deletion_response.cause.presence)
+                cause = pfcp_message->pfcp_session_deletion_response.cause.u8;
+            if (cause != OGS_PFCP_CAUSE_REQUEST_ACCEPTED &&
+                cause != OGS_PFCP_CAUSE_SESSION_CONTEXT_NOT_FOUND)
+                ogs_warn("Unconfirmed PFCP deletion for SMF-SEID[0x%lx] "
+                        "type[%d] Cause[%d]", (long)pfcp_xact->local_seid,
+                        pfcp_message->h.type, cause);
+
+            sess = smf_sess_find_by_id(OGS_POINTER_TO_UINT(pfcp_xact->data));
+            ogs_pfcp_xact_commit(pfcp_xact);
+            if (sess)
+                smf_sess_finish_replacement(sess);
+            goto n4_message_done;
         }
 
         e->pfcp_xact_id = pfcp_xact ? pfcp_xact->id : OGS_INVALID_POOL_ID;
@@ -442,12 +567,21 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
             ogs_error("PFCP state machine exception");
         }
 
+    n4_message_done:
         ogs_pkbuf_free(recvbuf);
         ogs_pfcp_message_free(pfcp_message);
         break;
     case SMF_EVT_N4_TIMER:
     case SMF_EVT_N4_NO_HEARTBEAT:
         ogs_assert(e);
+        if (e->h.timer_id == SMF_TIMER_PFCP_NO_DELETION_RESPONSE &&
+            e->release.trigger ==
+                OGS_PFCP_DELETE_TRIGGER_SESSION_REPLACEMENT) {
+            sess = smf_sess_find_by_id(e->sess_id);
+            if (sess)
+                smf_sess_finish_replacement(sess);
+            break;
+        }
         pfcp_node = e->pfcp_node;
         ogs_assert(pfcp_node);
         ogs_assert(OGS_FSM_STATE(&pfcp_node->sm));
@@ -456,20 +590,29 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
         break;
 
     case OGS_EVENT_SBI_SERVER:
-        sbi_request = e->h.sbi.request;
-        ogs_assert(sbi_request);
-
         stream_id = OGS_POINTER_TO_UINT(e->h.sbi.data);
         ogs_assert(stream_id >= OGS_MIN_POOL_ID &&
                 stream_id <= OGS_MAX_POOL_ID);
 
         stream = ogs_sbi_stream_find_by_id(stream_id);
-        if (!stream) {
-            ogs_error("STREAM has already been removed [%d]", stream_id);
-            break;
+        if (e->h.sbi.message) {
+            sbi_message = *e->h.sbi.message;
+            ogs_free(e->h.sbi.message);
+            e->h.sbi.message = NULL;
+            if (!stream) {
+                ogs_sbi_message_free(&sbi_message);
+                break;
+            }
+            rv = OGS_OK;
+        } else {
+            if (!stream) {
+                ogs_error("STREAM has already been removed [%d]", stream_id);
+                break;
+            }
+            sbi_request = e->h.sbi.request;
+            ogs_assert(sbi_request);
+            rv = ogs_sbi_parse_request(&sbi_message, sbi_request);
         }
-
-        rv = ogs_sbi_parse_request(&sbi_message, sbi_request);
         if (rv != OGS_OK) {
             /* 'sbi_message' buffer is released in ogs_sbi_parse_request() */
             ogs_error("cannot parse HTTP sbi_message");
@@ -481,13 +624,15 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
             break;
         }
 
-        SWITCH(sbi_message.h.service.name)
-        CASE(OGS_SBI_SERVICE_NAME_NUDM_SDM)
+        service_name_id = ogs_sbi_service_name_id_from_string(
+                sbi_message.h.service.name);
+        switch (service_name_id) {
+        case OpenAPI_service_name_nudm_sdm:
             api_version = OGS_SBI_API_V2;
             break;
-        DEFAULT
+        default:
             api_version = OGS_SBI_API_V1;
-        END
+        }
 
         ogs_assert(api_version);
         if (strcmp(sbi_message.h.api.version, api_version) != 0) {
@@ -500,8 +645,8 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
             break;
         }
 
-        SWITCH(sbi_message.h.service.name)
-        CASE(OGS_SBI_SERVICE_NAME_NNRF_NFM)
+        switch (service_name_id) {
+        case OpenAPI_service_name_nnrf_nfm:
 
             SWITCH(sbi_message.h.resource.component[0])
             CASE(OGS_SBI_RESOURCE_NAME_NF_STATUS_NOTIFY)
@@ -530,7 +675,7 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
             END
             break;
 
-        CASE(OGS_SBI_SERVICE_NAME_NSMF_PDUSESSION)
+        case OpenAPI_service_name_nsmf_pdusession:
             SWITCH(sbi_message.h.resource.component[0])
             CASE(OGS_SBI_RESOURCE_NAME_SM_CONTEXTS)
                 SWITCH(sbi_message.h.method)
@@ -560,6 +705,9 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
                         break;
 
                     DEFAULT
+                        if (defer_session_create(&sbi_message, stream,
+                                    e->h.sbi.request == NULL))
+                            break;
                         sess = smf_sess_add_by_sm_context(&sbi_message);
                         if (!sess) {
                             ogs_error("smf_sess_add_by_sbi_message() failed");
@@ -629,6 +777,9 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
                         break;
 
                     DEFAULT
+                        if (defer_session_create(&sbi_message, stream,
+                                    e->h.sbi.request == NULL))
+                            break;
                         sess = smf_sess_add_by_pdu_session(&sbi_message);
                         if (!sess) {
                             ogs_error("smf_sess_add_by_sbi_message() failed");
@@ -726,7 +877,7 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
             END
             break;
 
-        CASE(OGS_SBI_SERVICE_NAME_NSMF_CALLBACK)
+        case OGS_SBI_SERVICE_NAME_ID_NSMF_CALLBACK:
             SWITCH(sbi_message.h.resource.component[0])
             CASE(OGS_SBI_RESOURCE_NAME_N1_N2_FAILURE_NOTIFY)
                 smf_namf_comm_handle_n1_n2_message_transfer_failure_notify(
@@ -794,13 +945,13 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
             END
             break;
 
-        DEFAULT
+        default:
             ogs_error("Invalid API name [%s]", sbi_message.h.service.name);
             ogs_assert(true ==
                 ogs_sbi_server_send_error(stream,
                     OGS_SBI_HTTP_STATUS_BAD_REQUEST, &sbi_message,
                     "Invalid API name", sbi_message.h.service.name, NULL));
-        END
+        }
 
         /* In lib/sbi/server.c, notify_completed() releases 'request' buffer. */
         ogs_sbi_message_free(&sbi_message);
@@ -819,13 +970,15 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
             break;
         }
 
-        SWITCH(sbi_message.h.service.name)
-        CASE(OGS_SBI_SERVICE_NAME_NUDM_SDM)
+        service_name_id = ogs_sbi_service_name_id_from_string(
+                sbi_message.h.service.name);
+        switch (service_name_id) {
+        case OpenAPI_service_name_nudm_sdm:
             api_version = OGS_SBI_API_V2;
             break;
-        DEFAULT
+        default:
             api_version = OGS_SBI_API_V1;
-        END
+        }
 
         ogs_assert(api_version);
         if (strcmp(sbi_message.h.api.version, api_version) != 0) {
@@ -835,91 +988,26 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
             break;
         }
 
-        SWITCH(sbi_message.h.service.name)
-        CASE(OGS_SBI_SERVICE_NAME_NNRF_NFM)
+        switch (service_name_id) {
+        case OpenAPI_service_name_nnrf_nfm:
 
             SWITCH(sbi_message.h.resource.component[0])
             CASE(OGS_SBI_RESOURCE_NAME_NF_INSTANCES)
                 nf_instance = e->h.sbi.data;
                 ogs_assert(nf_instance);
 
-    /*
-     * Guard against dispatching to an FSM that may have been finalized
-     * by an asynchronous shutdown triggered by SIGTERM.
-     *
-     * In init.c’s event_termination(), which can be invoked asynchronously
-     * when the process receives SIGTERM, we iterate over all NF instances:
-     *     ogs_list_for_each(&ogs_sbi_self()->nf_instance_list, nf_instance)
-     *         ogs_sbi_nf_fsm_fini(nf_instance);
-     * and call ogs_fsm_fini() on each instance’s FSM. That finalizes the FSM
-     * and its state is reset to zero.
-     *
-     * After event_termination(), any incoming SBI response—such as an NRF
-     * client callback arriving after deregistration—would otherwise be
-     * dispatched into a dead FSM and trigger an assertion failure.
-     *
-     * To avoid this, we check OGS_FSM_STATE(&nf_instance->sm):
-     *   - If non-zero, the FSM is still active and can safely handle the event.
-     *   - If zero, the FSM has already been finalized by event_termination(),
-     *     so we log and drop the event to allow graceful shutdown.
-     */
+                /* Dispatch only while the NF instance FSM is active. */
                 if (OGS_FSM_STATE(&nf_instance->sm)) {
                     e->h.sbi.message = &sbi_message;
                     ogs_fsm_dispatch(&nf_instance->sm, e);
                 } else
-                    ogs_error("NF instance FSM has been finalized");
+                    ogs_warn("NF instance FSM has been finalized");
 
                 break;
 
             CASE(OGS_SBI_RESOURCE_NAME_SUBSCRIPTIONS)
-                subscription_data = e->h.sbi.data;
-                ogs_assert(subscription_data);
-
-                SWITCH(sbi_message.h.method)
-                CASE(OGS_SBI_HTTP_METHOD_POST)
-                    if (sbi_message.res_status == OGS_SBI_HTTP_STATUS_CREATED ||
-                        sbi_message.res_status == OGS_SBI_HTTP_STATUS_OK) {
-                        ogs_nnrf_nfm_handle_nf_status_subscribe(
-                                subscription_data, &sbi_message);
-                    } else {
-                        ogs_error("HTTP response error : %d",
-                                sbi_message.res_status);
-                    }
-                    break;
-
-                CASE(OGS_SBI_HTTP_METHOD_PATCH)
-                    if (sbi_message.res_status == OGS_SBI_HTTP_STATUS_OK ||
-                        sbi_message.res_status ==
-                            OGS_SBI_HTTP_STATUS_NO_CONTENT) {
-                        ogs_nnrf_nfm_handle_nf_status_update(
-                                subscription_data, &sbi_message);
-                    } else {
-                        ogs_error("[%s] HTTP response error [%d]",
-                                subscription_data->id ?
-                                    subscription_data->id : "Unknown",
-                                sbi_message.res_status);
-                    }
-                    break;
-
-                CASE(OGS_SBI_HTTP_METHOD_DELETE)
-                    if (sbi_message.res_status ==
-                            OGS_SBI_HTTP_STATUS_NO_CONTENT)
-                        ogs_info("[%s] Subscription deleted",
-                                subscription_data->id ?
-                                    subscription_data->id : "Unknown");
-                    else
-                        ogs_error("[%s] HTTP response error [%d]",
-                                subscription_data->id ?
-                                    subscription_data->id : "Unknown",
-                                sbi_message.res_status);
-
-                    ogs_sbi_subscription_data_remove(subscription_data);
-                    break;
-
-                DEFAULT
-                    ogs_error("Invalid HTTP method [%s]", sbi_message.h.method);
-                    ogs_assert_if_reached();
-                END
+                ogs_nnrf_nfm_handle_nf_status_subscription_response(
+                        &sbi_message, e->h.sbi.data);
                 break;
 
             DEFAULT
@@ -929,7 +1017,7 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
             END
             break;
 
-        CASE(OGS_SBI_SERVICE_NAME_NNRF_DISC)
+        case OpenAPI_service_name_nnrf_disc:
             SWITCH(sbi_message.h.resource.component[0])
             CASE(OGS_SBI_RESOURCE_NAME_NF_INSTANCES)
                 sbi_xact_id = OGS_POINTER_TO_UINT(e->h.sbi.data);
@@ -967,10 +1055,10 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
             END
             break;
 
-        CASE(OGS_SBI_SERVICE_NAME_NUDM_SDM)
-        CASE(OGS_SBI_SERVICE_NAME_NPCF_SMPOLICYCONTROL)
-        CASE(OGS_SBI_SERVICE_NAME_NAMF_COMM)
-        CASE(OGS_SBI_SERVICE_NAME_NSMF_PDUSESSION)
+        case OpenAPI_service_name_nudm_sdm:
+        case OpenAPI_service_name_npcf_smpolicycontrol:
+        case OpenAPI_service_name_namf_comm:
+        case OpenAPI_service_name_nsmf_pdusession:
             sbi_xact_id = OGS_POINTER_TO_UINT(e->h.sbi.data);
             ogs_assert(sbi_xact_id >= OGS_MIN_POOL_ID &&
                     sbi_xact_id <= OGS_MAX_POOL_ID);
@@ -988,17 +1076,35 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
             ogs_assert(sbi_object_id >= OGS_MIN_POOL_ID &&
                     sbi_object_id <= OGS_MAX_POOL_ID);
 
+            /*
+             * During UE-initiated PDU Session Release, SBI cleanup requests
+             * may be sent without an associated HTTP stream.
+             * In this case, e->h.sbi.data still contains the SBI transaction
+             * ID, which the session FSM interprets as a stream ID.
+             *
+             * If the transaction ID coincides with an unrelated HTTP stream
+             * ID (e.g., a concurrent SM Context Modification for another
+             * PDU session), subsequent cleanup requests may be incorrectly
+             * associated with that stream. When the unrelated stream closes,
+             * the pending transaction is canceled, leaving the PDU session
+             * stuck in smf_gsm_state_5gc_session_will_deregister.
+             *
+             * Explicitly clear the stream ID when no valid association exists
+             * to prevent confusing the transaction ID with a stream ID.
+             */
             if (sbi_xact->assoc_stream_id >= OGS_MIN_POOL_ID &&
                 sbi_xact->assoc_stream_id <= OGS_MAX_POOL_ID)
                 e->h.sbi.data = OGS_UINT_TO_POINTER(sbi_xact->assoc_stream_id);
+            else
+                e->h.sbi.data = OGS_UINT_TO_POINTER(OGS_INVALID_POOL_ID);
 
             e->h.sbi.state = sbi_xact->state;
 
             ogs_sbi_xact_remove(sbi_xact);
 
             sess = smf_sess_find_by_id(sbi_object_id);
-            if (!sess) {
-                ogs_error("Session has already been removed");
+            if (!sess || sess->replacement_create) {
+                ogs_error("Session has been removed or is being replaced");
                 break;
             }
             smf_ue = smf_ue_find_by_id(sess->smf_ue_id);
@@ -1011,7 +1117,7 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
             ogs_fsm_dispatch(&sess->sm, e);
             break;
 
-        CASE(OGS_SBI_SERVICE_NAME_NUDM_UECM)
+        case OpenAPI_service_name_nudm_uecm:
             sbi_xact_id = OGS_POINTER_TO_UINT(e->h.sbi.data);
             ogs_assert(sbi_xact_id >= OGS_MIN_POOL_ID &&
                     sbi_xact_id <= OGS_MAX_POOL_ID);
@@ -1039,8 +1145,8 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
             ogs_sbi_xact_remove(sbi_xact);
 
             sess = smf_sess_find_by_id(sbi_object_id);
-            if (!sess) {
-                ogs_error("Session has already been removed");
+            if (!sess || sess->replacement_create) {
+                ogs_error("Session has been removed or is being replaced");
                 break;
             }
             smf_ue = smf_ue_find_by_id(sess->smf_ue_id);
@@ -1091,9 +1197,11 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
                         &sess->serving_plmn_id, &sess->s_nssai,
                         SMF_METR_CTR_SM_PDUSESSIONCREATIONSUCC, 1);
             } else if (state == SMF_UECM_STATE_REGISTERED_HR) {
-                if (stream)
-                    smf_sbi_send_pdu_session_created_data(sess, stream);
-                else
+                if (stream) {
+                    if (smf_sbi_send_pdu_session_created_data(
+                                sess, stream) == false)
+                        break;
+                } else
                     ogs_error("Stream has already been removed");
 
                 smf_metrics_inst_by_slice_add(
@@ -1106,7 +1214,7 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
  * the session is active on UE, RAN, and SMF before applying QoS updates.
  *
  * Home-Routed Roaming: trigger PDU Session Modification at step 13
- * immediately after H-SMF’s CreateSMContext response and H-UPF N4 setup
+ * immediately after H-SMFâ€™s CreateSMContext response and H-UPF N4 setup
  * to apply QoS updates without waiting for V-SMF or RAN setup.
  */
                 smf_qos_flow_binding(sess);
@@ -1124,10 +1232,10 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
  * Normally, step 11 (SMContextStatusNotify) informs the AMF that the SM
  * Context has been released, and SMF would then delete the session state.
  * However, if the AMF triggers a release while a new establishment is still
- * underway (the PFCP Modification and NAS Registration in steps 16a–16c),
+ * underway (the PFCP Modification and NAS Registration in steps 16aâ€“16c),
  * deleting the context too early causes those procedures to fail.
  *
- * To avoid this race, we defer step 11 until after steps 12–15 complete:
+ * To avoid this race, we defer step 11 until after steps 12â€“15 complete:
  * subscription termination, policy cleanup, and UDM deregistration. This
  * delay allows both the old (released) context and the new (establishing)
  * context to coexist in SMF, so that PFCP and NAS messages can still find
@@ -1136,7 +1244,7 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
  *
  * This ensures:
  *  - PFCP Modification (step 16a) still locates its context
- *  - NAS Registration (steps 16b–16c) can finish successfully
+ *  - NAS Registration (steps 16bâ€“16c) can finish successfully
  *  - The final cleanup (deferred step 11) does not interrupt any in-flight
  *    procedures
  *
@@ -1255,10 +1363,10 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
 
             break;
 
-        DEFAULT
+        default:
             ogs_error("Invalid service name [%s]", sbi_message.h.service.name);
             ogs_assert_if_reached();
-        END
+        }
 
         ogs_sbi_message_free(&sbi_message);
         ogs_sbi_response_free(sbi_response);
@@ -1272,9 +1380,15 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
         case OGS_TIMER_NF_INSTANCE_HEARTBEAT_INTERVAL:
         case OGS_TIMER_NF_INSTANCE_NO_HEARTBEAT:
         case OGS_TIMER_NF_INSTANCE_VALIDITY:
-            nf_instance = e->h.sbi.data;
-            ogs_assert(nf_instance);
+            nf_instance = ogs_sbi_nf_instance_find_by_pool_id(
+                    OGS_POINTER_TO_UINT(e->h.sbi.data));
+            if (!nf_instance) {
+                ogs_error("NF Instance has already been removed [%d]",
+                        (int)OGS_POINTER_TO_UINT(e->h.sbi.data));
+                break;
+            }
             ogs_assert(OGS_FSM_STATE(&nf_instance->sm));
+            e->h.sbi.data = nf_instance;
 
             ogs_sbi_self()->nf_instance->load = smf_instance_get_load();
 
@@ -1286,27 +1400,39 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
             break;
 
         case OGS_TIMER_SUBSCRIPTION_VALIDITY:
-            subscription_data = e->h.sbi.data;
-            ogs_assert(subscription_data);
-
-            ogs_assert(true ==
-                ogs_nnrf_nfm_send_nf_status_subscribe(
-                    ogs_sbi_self()->nf_instance->nf_type,
-                    subscription_data->req_nf_instance_id,
-                    subscription_data->subscr_cond.nf_type,
-                    subscription_data->subscr_cond.service_name));
+            subscription_data = ogs_sbi_subscription_data_find_by_pool_id(
+                    OGS_POINTER_TO_UINT(e->h.sbi.data));
+            if (!subscription_data) {
+                ogs_error("Subscription has already been removed [%d]",
+                        (int)OGS_POINTER_TO_UINT(e->h.sbi.data));
+                break;
+            }
 
             ogs_error("[%s] Subscription validity expired",
-                subscription_data->id);
-            ogs_sbi_subscription_data_remove(subscription_data);
+                    subscription_data->id ?
+                        subscription_data->id : "Unknown");
+
+            /*
+             * Helper strdup-s the fields we need, removes the old
+             * subscription so the pool slot is freed, then resubscribes.
+             */
+            (void)ogs_nnrf_nfm_send_nf_status_subscribe_renew(
+                    subscription_data);
             break;
 
         case OGS_TIMER_SUBSCRIPTION_PATCH:
-            subscription_data = e->h.sbi.data;
-            ogs_assert(subscription_data);
+            subscription_data = ogs_sbi_subscription_data_find_by_pool_id(
+                    OGS_POINTER_TO_UINT(e->h.sbi.data));
+            if (!subscription_data) {
+                ogs_error("Subscription has already been removed [%d]",
+                        (int)OGS_POINTER_TO_UINT(e->h.sbi.data));
+                break;
+            }
 
-            ogs_assert(true ==
-                ogs_nnrf_nfm_send_nf_status_update(subscription_data));
+            if (ogs_nnrf_nfm_send_nf_status_update(subscription_data) != true)
+                ogs_error("[%s] NF status subscription update failed",
+                        subscription_data->id ?
+                            subscription_data->id : "Unknown");
 
             ogs_info("[%s] Need to update Subscription",
                     subscription_data->id);
@@ -1364,11 +1490,13 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
             ogs_assert(sbi_object_id >= OGS_MIN_POOL_ID &&
                     sbi_object_id <= OGS_MAX_POOL_ID);
 
+            service_name_id = sbi_xact->service_name;
+
             ogs_sbi_xact_remove(sbi_xact);
 
             sess = smf_sess_find_by_id(sbi_object_id);
-            if (!sess) {
-                ogs_error("Session has already been removed");
+            if (!sess || sess->replacement_create) {
+                ogs_error("Session has been removed or is being replaced");
                 break;
             }
             smf_ue = smf_ue_find_by_id(sess->smf_ue_id);
@@ -1382,6 +1510,27 @@ void smf_state_operational(ogs_fsm_t *s, smf_event_t *e)
                         OGS_SBI_HTTP_STATUS_GATEWAY_TIMEOUT, NULL,
                         "Cannot receive SBI message", smf_ue->supi, NULL));
             }
+
+            if (service_name_id == OpenAPI_service_name_npcf_smpolicycontrol &&
+                !HOME_ROUTED_ROAMING_IN_HSMF(sess) &&
+                OGS_FSM_CHECK(&sess->sm,
+                    smf_gsm_state_wait_5gc_sm_policy_association)) {
+                e->sess_id = sess->id;
+                ogs_fsm_dispatch(&sess->sm, e);
+                break;
+            }
+
+            /*
+             * [Issue #4878]
+             *
+             * The AMF did not answer the N1N2 transfer of the PDU Session
+             * Establishment Reject. Nothing is left to do for the reject,
+             * so release the session as the answer would have done.
+             * Otherwise the session is never released.
+             */
+            if (service_name_id == OpenAPI_service_name_namf_comm &&
+                OGS_FSM_CHECK(&sess->sm, smf_gsm_state_5gc_n1_n2_reject))
+                SMF_SESS_CLEAR(sess);
             break;
 
         default:

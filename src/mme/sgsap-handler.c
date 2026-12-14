@@ -101,6 +101,13 @@ void sgsap_handle_location_update_accept(mme_vlr_t *vlr, ogs_pkbuf_t *pkbuf)
         goto error;
     }
 
+    /* TS 29.118 5.2.2.2.1: Ignore a response from the previous VLR. */
+    if (!mme_ue->csmap || mme_ue->csmap->vlr != vlr) {
+        ogs_warn("[%s] Ignoring Location Update Accept from VLR[%s]",
+                mme_ue->imsi_bcd, ogs_sockaddr_to_string_static(vlr->sa_list));
+        return;
+    }
+
     enb_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
     if (!enb_ue) {
         ogs_error("!enb_ue");
@@ -152,7 +159,7 @@ void sgsap_handle_location_update_accept(mme_vlr_t *vlr, ogs_pkbuf_t *pkbuf)
 
         /* check BCS regardless of active_flag */
         if (mme_ue->tracking_area_update_request_presencemask &
-            OGS_NAS_EPS_TRACKING_AREA_UPDATE_REQUEST_EPS_BEARER_CONTEXT_STATUS_TYPE) {
+            OGS_NAS_EPS_TRACKING_AREA_UPDATE_REQUEST_EPS_BEARER_CONTEXT_STATUS_PRESENT) {
             ogs_info("[%s] LU accept + TAU accept(active_flag=%d, BCS)",
                 mme_ue->imsi_bcd,
                 mme_ue->nas_eps.update.active_flag);
@@ -278,6 +285,13 @@ void sgsap_handle_location_update_reject(mme_vlr_t *vlr, ogs_pkbuf_t *pkbuf)
         return;
     }
 
+    /* TS 29.118 5.2.2.2.1: Ignore a response from the previous VLR. */
+    if (!mme_ue->csmap || mme_ue->csmap->vlr != vlr) {
+        ogs_warn("[%s] Ignoring Location Update Reject from VLR[%s]",
+                mme_ue->imsi_bcd, ogs_sockaddr_to_string_static(vlr->sa_list));
+        return;
+    }
+
     enb_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
     if (!enb_ue) {
         ogs_error("!enb_ue");
@@ -317,7 +331,7 @@ void sgsap_handle_location_update_reject(mme_vlr_t *vlr, ogs_pkbuf_t *pkbuf)
 
         /* check BCS regardless of active_flag */
         if (mme_ue->tracking_area_update_request_presencemask &
-            OGS_NAS_EPS_TRACKING_AREA_UPDATE_REQUEST_EPS_BEARER_CONTEXT_STATUS_TYPE) {
+            OGS_NAS_EPS_TRACKING_AREA_UPDATE_REQUEST_EPS_BEARER_CONTEXT_STATUS_PRESENT) {
             ogs_info("[%s] LU reject + TAU accept(active_flag=%d, BCS)",
                 mme_ue->imsi_bcd,
                 mme_ue->nas_eps.update.active_flag);
@@ -337,8 +351,12 @@ void sgsap_handle_location_update_reject(mme_vlr_t *vlr, ogs_pkbuf_t *pkbuf)
          * This ensures that the UE has acknowledged the new P-TMSI,
          * allowing the TAU procedure to complete successfully
          * and maintaining synchronization between the UE and the network.
+         *
+         * A pending GUTI also keeps the S1 connection, so that the UE can
+         * acknowledge it with TAU Complete.
          */
         if (!mme_ue->nas_eps.update.active_flag &&
+            !MME_NEXT_GUTI_IS_AVAILABLE(mme_ue) &&
             !MME_NEXT_P_TMSI_IS_AVAILABLE(mme_ue)) {
             enb_ue->relcause.group = S1AP_Cause_PR_nas;
             enb_ue->relcause.cause = S1AP_CauseNas_normal_release;
@@ -524,32 +542,10 @@ void sgsap_handle_detach_ack(mme_vlr_t *vlr, ogs_pkbuf_t *pkbuf)
     ogs_debug("    IMSI[%s]", mme_ue->imsi_bcd);
 
     enb_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
-    if (enb_ue) {
+    if (enb_ue)
         mme_send_delete_session_or_detach(enb_ue, mme_ue);
-    } else if (mme_ue->detach_type == MME_DETACH_TYPE_MME_IMPLICIT ||
-               mme_ue->detach_type == MME_DETACH_TYPE_HSS_EXPLICIT) {
-        /*
-         * Network-initiated detach of an idle UE (no S1 context): the VLR
-         * has confirmed, now delete the sessions and remove the UE context
-         * locally, as the non-SGs implicit detach path does. Without this
-         * the context of a UE registered for SGs (combined attach) stayed
-         * forever after an implicit detach, with its sessions, and e.g.
-         * blocked every S10 Forward Relocation Request for that IMSI.
-         */
-        ogs_info("[%s] SGsAP detach acknowledged: detaching idle UE "
-                "(no S1 context)", mme_ue->imsi_bcd);
-        mme_ue->ue_context_will_remove = false;
-        mme_send_delete_session_or_detach(NULL, mme_ue);
-        /*
-         * No session left to delete: nothing will come back from the SGW,
-         * so remove the context here (outside the EMM FSM, so it is safe).
-         * With sessions, the last Delete Session Response removes it.
-         */
-        if (mme_ue->ue_context_will_remove && mme_sess_count(mme_ue) == 0)
-            MME_UE_REMOVE_WITH_PAGING_FAIL(mme_ue);
-    } else {
+    else
         ogs_error("ENB-S1 Context has already been removed");
-    }
 }
 
 void sgsap_handle_paging_request(mme_vlr_t *vlr, ogs_pkbuf_t *pkbuf)
@@ -759,18 +755,40 @@ void sgsap_handle_downlink_unitdata(mme_vlr_t *vlr, ogs_pkbuf_t *pkbuf)
 
     ogs_tlv_free_all(root);
 
-    ogs_assert(nas_mobile_identity_imsi);
-    ogs_assert(nas_mobile_identity_imsi_len == SGSAP_IE_IMSI_LEN);
-    ogs_assert(nas_message_container_buffer);
-    ogs_assert(nas_message_container_length);
+    /* Received IEs are peer input, not internal invariants. Validate
+     * the size before reading the identity type or converting digits. */
+    if (!nas_mobile_identity_imsi) {
+        ogs_error("Missing SGsAP IMSI");
+        return;
+    }
+    if (nas_mobile_identity_imsi_len != SGSAP_IE_IMSI_LEN) {
+        ogs_error("Invalid SGsAP IMSI length [%d], expected [%d]",
+                nas_mobile_identity_imsi_len, SGSAP_IE_IMSI_LEN);
+        return;
+    }
+    if (nas_mobile_identity_imsi->type != OGS_NAS_MOBILE_IDENTITY_IMSI) {
+        ogs_error("Invalid SGsAP identity type [%d], expected [%d]",
+                nas_mobile_identity_imsi->type, OGS_NAS_MOBILE_IDENTITY_IMSI);
+        return;
+    }
+    if (!nas_message_container_buffer) {
+        ogs_error("Missing SGsAP NAS message container");
+        return;
+    }
+    if (!nas_message_container_length) {
+        ogs_error("Empty SGsAP NAS message container");
+        return;
+    }
+    if (nas_message_container_length > OGS_NAS_MAX_MESSAGE_CONTAINER_LEN) {
+        ogs_error("Invalid SGsAP NAS message container length [%d], "
+                "max [%d]", nas_message_container_length,
+                OGS_NAS_MAX_MESSAGE_CONTAINER_LEN);
+        return;
+    }
 
-    if (nas_mobile_identity_imsi->type == OGS_NAS_MOBILE_IDENTITY_IMSI) {
-
-        ogs_nas_eps_imsi_to_bcd(nas_mobile_identity_imsi,
-                nas_mobile_identity_imsi_len, imsi_bcd);
-        mme_ue = mme_ue_find_by_imsi_bcd(imsi_bcd);
-    } else
-        ogs_assert_if_reached();
+    ogs_nas_eps_imsi_to_bcd(nas_mobile_identity_imsi,
+            nas_mobile_identity_imsi_len, imsi_bcd);
+    mme_ue = mme_ue_find_by_imsi_bcd(imsi_bcd);
 
     if (!mme_ue) {
         ogs_error("No UE(mme-ue) context");

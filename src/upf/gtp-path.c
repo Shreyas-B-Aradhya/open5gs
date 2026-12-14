@@ -99,23 +99,28 @@ static uint16_t _get_eth_type(uint8_t *data, uint len) {
     return 0;
 }
 
-static void _gtpv1_tun_recv_common_cb(
-        short when, ogs_socket_t fd, bool has_eth, void *data)
-{
-    ogs_pkbuf_t *recvbuf = NULL;
+/* Drain budget per event loop read event for the UPF data-plane sockets.
+ * Single-packet dispatch caps DL throughput on CPU-constrained UPFs
+ * because the worker thread spends a non-trivial share of its time
+ * in epoll syscall and wakeups rather than packet processing.
+ * Draining up to N packets per callback amortises the dispatch and
+ * PDR-walk overhead and keeps the kernel rx queue from saturating
+ * between wakeups.  32 is a balance between batch efficiency and tail
+ * latency at ~1500 B packets / line rate.
+ */
+#ifndef UPF_SK_DRAIN_BUDGET
+#define UPF_SK_DRAIN_BUDGET 32
+#endif
 
+/* Owns recvbuf passed to it */
+static void _gtpv1_tun_recv_common_one(ogs_socket_t fd, ogs_pkbuf_t *recvbuf, bool has_eth)
+{
     upf_sess_t *sess = NULL;
     ogs_pfcp_pdr_t *pdr = NULL;
     ogs_pfcp_pdr_t *fallback_pdr = NULL;
     ogs_pfcp_far_t *far = NULL;
     ogs_pfcp_user_plane_report_t report;
     int i;
-
-    recvbuf = ogs_tun_read(fd, packet_pool);
-    if (!recvbuf) {
-        ogs_warn("ogs_tun_read() failed");
-        return;
-    }
 
     if (has_eth) {
         ogs_pkbuf_t *replybuf = NULL;
@@ -238,8 +243,9 @@ static void _gtpv1_tun_recv_common_cb(
         if (pdr->qer && pdr->qer->qfi)
             report.downlink_data.qfi = pdr->qer->qfi; /* for 5GC */
 
-        ogs_assert(OGS_OK ==
-            upf_pfcp_send_session_report_request(sess, &report));
+        if (upf_pfcp_send_session_report_request(
+                    sess, &report) != OGS_OK)
+            ogs_error("PFCP Session Report Request failed");
     }
 
     /*
@@ -252,6 +258,17 @@ cleanup:
     ogs_pkbuf_free(recvbuf);
 }
 
+static void _gtpv1_tun_recv_common_cb(short when, ogs_socket_t fd, bool has_eth, void *data)
+{
+    unsigned int i;
+    for (i = 0; i < UPF_SK_DRAIN_BUDGET; i++) {
+        ogs_pkbuf_t *recvbuf = ogs_tun_read(fd, packet_pool);
+        if (!recvbuf) /* EAGAIN, no more packets to process for now */
+            return;
+        _gtpv1_tun_recv_common_one(fd, recvbuf, has_eth);
+    }
+}
+
 static void _gtpv1_tun_recv_cb(short when, ogs_socket_t fd, void *data)
 {
     _gtpv1_tun_recv_common_cb(when, fd, false, data);
@@ -262,40 +279,162 @@ static void _gtpv1_tun_recv_eth_cb(short when, ogs_socket_t fd, void *data)
     _gtpv1_tun_recv_common_cb(when, fd, true, data);
 }
 
-static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
+/*
+ * A G-PDU on a known tunnel must carry an IP packet (UPF sessions are IPv4,
+ * IPv6 or IPv4v6). Some gNBs forward RAN-internal control PDUs received from
+ * the UE (e.g. 16-byte non-IP PDUs right after a QoS flow is added) or
+ * truncated packets as G-PDUs on N3. Such payloads are not user traffic:
+ * they must be discarded without any action, in particular without a GTP-U
+ * Error Indication, which makes the gNB delete the tunnel and tear down the
+ * PDU session or bearer (3GPP TS 29.281 clause 7.3.1 requires an Error
+ * Indication only when no tunnel context exists; here it does).
+ */
+static bool upf_gpdu_payload_is_ip(ogs_pkbuf_t *pkbuf)
+{
+    uint8_t ip_v;
+
+    if (!pkbuf || !pkbuf->data || pkbuf->len < 1)
+        return false;
+
+    ip_v = (*(uint8_t *)pkbuf->data) >> 4;
+
+    if (ip_v == 4) {
+        struct ip *ip_h = (struct ip *)pkbuf->data;
+        size_t ip_hlen, ip_len;
+
+        if (pkbuf->len < (unsigned int)sizeof(struct ip))
+            return false;
+
+        ip_hlen = (size_t)ip_h->ip_hl * 4;
+        ip_len = be16toh(ip_h->ip_len);
+
+        if (ip_hlen < sizeof(struct ip) || ip_hlen > ip_len)
+            return false;
+        if (ip_len > (size_t)pkbuf->len)
+            return false;
+
+        return true;
+
+    } else if (ip_v == 6) {
+        struct ip6_hdr *ip6_h = (struct ip6_hdr *)pkbuf->data;
+        size_t payload_len;
+
+        if (pkbuf->len < (unsigned int)sizeof(struct ip6_hdr))
+            return false;
+
+        /* Payload length 0 means a jumbogram; rule matching checks it. */
+        payload_len = be16toh(ip6_h->ip6_plen);
+        if (payload_len &&
+            sizeof(struct ip6_hdr) + payload_len > (size_t)pkbuf->len)
+            return false;
+
+        return true;
+    }
+
+    return false;
+}
+
+static void upf_gpdu_drop_malformed(ogs_pkbuf_t *pkbuf,
+        uint32_t teid, uint8_t qfi, const ogs_sockaddr_t *from)
+{
+    static uint64_t dropped = 0;
+    char buf[OGS_ADDRSTRLEN];
+
+    dropped++;
+    /* Rate-limited: the first 10, then every 1000th. */
+    if (dropped <= 10 || (dropped % 1000) == 0) {
+        ogs_warn("[DROP] Non-IP/malformed G-PDU [TEID:0x%x QFI:%d "
+                "len:%u first-byte:0x%02x] from [%s] - discarded, "
+                "no Error Indication (total %llu)",
+                teid, qfi, pkbuf->len,
+                pkbuf->len ? *(uint8_t *)pkbuf->data : 0,
+                OGS_ADDR(from, buf), (unsigned long long)dropped);
+        ogs_log_hexdump(OGS_LOG_WARN, pkbuf->data,
+                pkbuf->len > 64 ? 64 : pkbuf->len);
+    }
+}
+
+/*
+ * Issue #5103
+ *
+ * Does this FAR send the packet out to the local data network (TUN/TAP)?
+ *
+ * Destination Interface "Core" means the uplink direction
+ * (TS29.244 clause 5.4.3). The 3GPP Interface Type (N6, SGi, ...) only
+ * tells which interface, and it may be omitted (TS29.244 Table 7.5.2.3-2).
+ */
+static bool is_local_data_network(ogs_pfcp_far_t *far)
+{
+    if (far->dst_if != OGS_PFCP_INTERFACE_CORE)
+        return false;
+
+    /* Outer Header Creation means another GTP-U hop, e.g. N9 */
+    if (far->outer_header_creation.gtpu4 || far->outer_header_creation.gtpu6)
+        return false;
+
+    /* No type: an ordinary uplink to the data network */
+    if (far->dst_if_type_presence == false)
+        return true;
+
+    /* 5GC */
+    if (far->dst_if_type == OGS_PFCP_3GPP_INTERFACE_TYPE_N6)
+        return true;
+
+    /* EPC */
+    if (far->dst_if_type == OGS_PFCP_3GPP_INTERFACE_TYPE_SGI)
+        return true;
+
+    return false;
+}
+
+/*
+ * Should the source IP of this packet be checked against the UE IP?
+ *
+ * The check also finds the UE subnet (TUN/TAP device),
+ * so it is required whenever the packet goes to the local data network.
+ */
+static bool needs_ue_ip_check(ogs_pfcp_pdr_t *pdr, bool to_data_network)
+{
+    ogs_pfcp_far_t *far = pdr->far;
+
+    /* Only packets coming from the UE side */
+    if (pdr->src_if != OGS_PFCP_INTERFACE_ACCESS)
+        return false;
+
+    /* Issue #5103: EPC S5/S8-U or no type also needs the UE subnet */
+    if (to_data_network == true)
+        return true;
+
+    /*
+     * Home Routed Roaming is excluded from this check,
+     * as the V-UPF does not have the UE IP address.
+     */
+    if (far->dst_if_type_presence == true &&
+        far->dst_if_type == OGS_PFCP_3GPP_INTERFACE_TYPE_N9_FOR_ROAMING)
+        return false;
+
+    /* Existing check, e.g. N3 -> CP-function */
+    if (pdr->src_if_type_presence == true &&
+        pdr->src_if_type == OGS_PFCP_3GPP_INTERFACE_TYPE_N3_3GPP_ACCESS)
+        return true;
+    if (pdr->src_if_type_presence == true &&
+        pdr->src_if_type == OGS_PFCP_3GPP_INTERFACE_TYPE_N9_FOR_ROAMING)
+        return true;
+
+    return false;
+}
+
+static void _gtpv1_u_recv_one(ogs_socket_t fd, ogs_sock_t *sock, ogs_pkbuf_t *pkbuf, const ogs_sockaddr_t *from)
 {
     int len;
-    ssize_t size;
     char buf1[OGS_ADDRSTRLEN];
     char buf2[OGS_ADDRSTRLEN];
 
     upf_sess_t *sess = NULL;
 
-    ogs_pkbuf_t *pkbuf = NULL;
-    ogs_sock_t *sock = NULL;
-    ogs_sockaddr_t from;
-
     ogs_gtp2_header_t *gtp_h = NULL;
     ogs_gtp2_header_desc_t header_desc;
     ogs_pfcp_user_plane_report_t report;
-
-    ogs_assert(fd != INVALID_SOCKET);
-    sock = data;
-    ogs_assert(sock);
-
-    pkbuf = ogs_pkbuf_alloc(packet_pool, OGS_MAX_PKT_LEN);
-    ogs_assert(pkbuf);
-    ogs_pkbuf_reserve(pkbuf, OGS_TUN_MAX_HEADROOM);
-    ogs_pkbuf_put(pkbuf, OGS_MAX_PKT_LEN-OGS_TUN_MAX_HEADROOM);
-
-    size = ogs_recvfrom(fd, pkbuf->data, pkbuf->len, 0, &from);
-    if (size <= 0) {
-        ogs_log_message(OGS_LOG_ERROR, ogs_socket_errno,
-                "ogs_recv() failed");
-        goto cleanup;
-    }
-
-    ogs_pkbuf_trim(pkbuf, size);
 
     ogs_assert(pkbuf);
     ogs_assert(pkbuf->len);
@@ -316,16 +455,16 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
     if (header_desc.type == OGS_GTPU_MSGTYPE_ECHO_REQ) {
         ogs_pkbuf_t *echo_rsp;
 
-        ogs_info("[RECV] Echo Request from [%s]", OGS_ADDR(&from, buf1));
+        ogs_info("[RECV] Echo Request from [%s]", OGS_ADDR(from, buf1));
         echo_rsp = ogs_gtp2_handle_echo_req(pkbuf);
         ogs_expect(echo_rsp);
         if (echo_rsp) {
             ssize_t sent;
 
             /* Echo reply */
-            ogs_info("[SEND] Echo Response to [%s]", OGS_ADDR(&from, buf1));
+            ogs_info("[SEND] Echo Response to [%s]", OGS_ADDR(from, buf1));
 
-            sent = ogs_sendto(fd, echo_rsp->data, echo_rsp->len, 0, &from);
+            sent = ogs_sendto(fd, echo_rsp->data, echo_rsp->len, 0, from);
             if (sent < 0 || sent != echo_rsp->len) {
                 ogs_log_message(OGS_LOG_ERROR, ogs_socket_errno,
                         "ogs_sendto() failed");
@@ -343,7 +482,7 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
     }
 
     ogs_trace("[RECV] GPU-U Type [%d] from [%s] : TEID[0x%x]",
-            header_desc.type, OGS_ADDR(&from, buf1), header_desc.teid);
+            header_desc.type, OGS_ADDR(from, buf1), header_desc.teid);
 
     /* Remove GTP header and send packets to TUN interface */
     ogs_assert(ogs_pkbuf_pull(pkbuf, len));
@@ -364,8 +503,9 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
                 sess = UPF_SESS(far->sess);
                 ogs_assert(sess);
 
-                ogs_assert(OGS_OK ==
-                    upf_pfcp_send_session_report_request(sess, &report));
+                if (upf_pfcp_send_session_report_request(
+                            sess, &report) != OGS_OK)
+                    ogs_error("PFCP Session Report Request failed");
             }
 
         } else {
@@ -380,6 +520,8 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
         ogs_pfcp_sess_t *pfcp_sess = NULL;
         ogs_pfcp_pdr_t *pdr = NULL;
         ogs_pfcp_far_t *far = NULL;
+        bool to_data_network = false;
+        bool teid_matched = false;
 
         ogs_pfcp_subnet_t *subnet = NULL;
         ogs_pfcp_dev_t *dev = NULL;
@@ -416,14 +558,25 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
                    (ogs_pfcp_self()->local_recovery +
                     ogs_time_sec(ogs_local_conf()->time.message.pfcp.
                         association_interval))) {
-                ogs_error("[%s] Send Error Indication [TEID:0x%x] to [%s]",
+                ogs_warn("[%s] Send Error Indication [TEID:0x%x] to [%s]",
                         OGS_ADDR(&sock->local_addr, buf1),
                         header_desc.teid,
-                        OGS_ADDR(&from, buf2));
+                        OGS_ADDR(from, buf2));
                 ogs_gtp1_send_error_indication(
                         sock, header_desc.teid,
-                        header_desc.qos_flow_identifier, &from);
+                        header_desc.qos_flow_identifier, from);
             }
+            goto cleanup;
+        }
+
+        /*
+         * The tunnel exists. Discard a payload that is not a well-formed
+         * IP packet before any PDR matching, so that it can neither be
+         * forwarded nor trigger an Error Indication towards the RAN.
+         */
+        if (!upf_gpdu_payload_is_ip(pkbuf)) {
+            upf_gpdu_drop_malformed(pkbuf, header_desc.teid,
+                    header_desc.qos_flow_identifier, from);
             goto cleanup;
         }
 
@@ -462,6 +615,13 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
                 if (header_desc.teid != pdr->f_teid.teid)
                     continue;
 
+                /*
+                 * At least one PDR of this session owns the TEID of the
+                 * incoming G-PDU, i.e. the GTP-U tunnel endpoint (and the
+                 * associated bearer/QoS-flow context) does exist locally.
+                 */
+                teid_matched = true;
+
                 /* Check if QFI */
                 if (pdr->qfi && pdr->qfi != header_desc.qos_flow_identifier)
                     continue;
@@ -475,7 +635,46 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
             }
 
             if (!pdr) {
+                if (teid_matched) {
+                    /*
+                     * The TEID of the G-PDU is owned by a PDR of this
+                     * session, but the packet did not match the PDR
+                     * (QFI mismatch or SDF filter mismatch), e.g. a
+                     * stray/off-filter uplink packet forwarded by the
+                     * RAN during handover.
+                     *
+                     * 3GPP TS 29.281 clause 7.3.1 mandates a GTP-U Error
+                     * Indication only for a G-PDU "for which no EPS
+                     * Bearer context, PDP context, PDU Session, MBMS
+                     * Bearer context, or RAB exists". Here the bearer
+                     * context and the GTP-U tunnel endpoint do exist;
+                     * only the packet classification failed.
+                     *
+                     * Sending an Error Indication in this case misleads
+                     * the peer: per 3GPP TS 23.007 clause 21 the
+                     * receiving node deletes the associated bearer
+                     * context, so a single off-filter packet (e.g. ICMP)
+                     * on a live dedicated (voice) bearer tears the
+                     * bearer down and drops the ongoing call.
+                     *
+                     * Therefore the off-filter packet is discarded
+                     * without an Error Indication, mirroring the SGW-U
+                     * behaviour.
+                     */
+                    ogs_error("[DROP] Off-filter G-PDU "
+                            "[TEID:0x%x QFI:%d] from [%s]",
+                            header_desc.teid,
+                            header_desc.qos_flow_identifier,
+                            OGS_ADDR(from, buf2));
+                    goto cleanup;
+                }
+
                 /*
+                 * The TEID is not owned by any PDR of the session found
+                 * in the TEID hash, so no bearer context exists for this
+                 * G-PDU; keep the legacy behaviour and send the Error
+                 * Indication (3GPP TS 29.281 clause 7.3.1).
+                 *
                  * TS23.527 Restoration procedures
                  * 4.3 UPF Restoration Procedures
                  * 4.3.2 Restoration Procedure for PSA UPF Restart
@@ -492,10 +691,10 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
                             "[%s] Send Error Indication [TEID:0x%x] to [%s]",
                             OGS_ADDR(&sock->local_addr, buf1),
                             header_desc.teid,
-                            OGS_ADDR(&from, buf2));
+                            OGS_ADDR(from, buf2));
                     ogs_gtp1_send_error_indication(
                             sock, header_desc.teid,
-                            header_desc.qos_flow_identifier, &from);
+                            header_desc.qos_flow_identifier, from);
                 }
                 goto cleanup;
             }
@@ -577,29 +776,21 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
          */
 
         /*
-         * We first verify whether the Source Interface of the PDR is set
-         * to ACCESS and if it corresponds to N3 3GPP ACCESS.
+         * Issue #5103
          *
-         * This is because IP source spoofing checks are performed only
-         * in such cases.
+         * Local data network: N6 (5GC), SGi (EPC) or no type.
          */
-        if (pdr->src_if == OGS_PFCP_INTERFACE_ACCESS &&
-            pdr->src_if_type_presence == true &&
-            (pdr->src_if_type == OGS_PFCP_3GPP_INTERFACE_TYPE_N3_3GPP_ACCESS ||
-             pdr->src_if_type == OGS_PFCP_3GPP_INTERFACE_TYPE_N9_FOR_ROAMING)) {
+        to_data_network = is_local_data_network(far);
 
-            if (far->dst_if_type_presence == true &&
-                far->dst_if_type ==
-                    OGS_PFCP_3GPP_INTERFACE_TYPE_N9_FOR_ROAMING) {
-                /*
-                 * <SKIP>
-                 *
-                 * However, Home Routed Roaming is excluded from this check,
-                 * as the V-UPF does not have the necessary IP address
-                 * information to perform the verification.
-                 */
+        /* Only FORW may deliver to the local data network. This path
+         * has no uplink buffer. */
+        if (to_data_network &&
+            !(far->apply_action & OGS_PFCP_APPLY_ACTION_FORW))
+            goto cleanup;
 
-            } else if (ip_h->ip_v == 4 && sess->ipv4) {
+        if (needs_ue_ip_check(pdr, to_data_network) == true) {
+
+            if (ip_h->ip_v == 4 && sess->ipv4) {
                 src_addr = (void *)&ip_h->ip_src.s_addr;
                 ogs_assert(src_addr);
 
@@ -699,9 +890,7 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
 
         }
 
-        if (far->dst_if == OGS_PFCP_INTERFACE_CORE &&
-            far->dst_if_type_presence == true &&
-            far->dst_if_type == OGS_PFCP_3GPP_INTERFACE_TYPE_N6) {
+        if (to_data_network == true) {
 
             upf_sess_t *dst_sess = NULL;
             ogs_pfcp_pdr_t *dl_pdr = NULL;
@@ -809,8 +998,9 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
                             dl_report.downlink_data.qfi =
                                 dl_pdr->qer->qfi; /* for 5GC */
 
-                        ogs_assert(OGS_OK ==
-                            upf_pfcp_send_session_report_request(dl_sess, &dl_report));
+                        if (upf_pfcp_send_session_report_request(
+                                    dl_sess, &dl_report) != OGS_OK)
+                            ogs_error("PFCP Session Report Request failed");
                     }
 
                     /*
@@ -874,8 +1064,9 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
                 if (pdr->qer && pdr->qer->qfi)
                     report.downlink_data.qfi = pdr->qer->qfi; /* for 5GC */
 
-                ogs_assert(OGS_OK ==
-                    upf_pfcp_send_session_report_request(sess, &report));
+                if (upf_pfcp_send_session_report_request(
+                            sess, &report) != OGS_OK)
+                    ogs_error("PFCP Session Report Request failed");
             }
 
             /*
@@ -891,6 +1082,38 @@ static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
 
 cleanup:
     ogs_pkbuf_free(pkbuf);
+}
+
+static void _gtpv1_u_recv_cb(short when, ogs_socket_t fd, void *data)
+{
+    ogs_sock_t *sock = NULL;
+    unsigned int i;
+
+    ogs_assert(fd != INVALID_SOCKET);
+    sock = data;
+    ogs_assert(sock);
+
+    for (i = 0; i < UPF_SK_DRAIN_BUDGET; i++) {
+        ssize_t size;
+        ogs_sockaddr_t from;
+        ogs_pkbuf_t *pkbuf = ogs_pkbuf_alloc(packet_pool, OGS_MAX_PKT_LEN);
+        ogs_assert(pkbuf);
+        ogs_pkbuf_reserve(pkbuf, OGS_TUN_MAX_HEADROOM);
+        ogs_pkbuf_put(pkbuf, OGS_MAX_PKT_LEN-OGS_TUN_MAX_HEADROOM);
+
+        size = ogs_recvfrom(fd, pkbuf->data, pkbuf->len, 0, &from);
+        if (size <= 0) {
+            /* EAGAIN on a non-blocking UDP socket means the kernel rx queue
+            * has been drained -- return to the event loop for the next
+            * wakeup.  Surface only real errors. */
+            if (ogs_socket_errno != OGS_EAGAIN)
+                ogs_log_message(OGS_LOG_ERROR, ogs_socket_errno, "ogs_recv() failed");
+            ogs_pkbuf_free(pkbuf);
+            return;
+        }
+        ogs_pkbuf_trim(pkbuf, size);
+        _gtpv1_u_recv_one(fd, sock, pkbuf, &from);
+    }
 }
 
 int upf_gtp_init(void)

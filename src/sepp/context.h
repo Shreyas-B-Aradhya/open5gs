@@ -68,6 +68,7 @@ typedef struct sepp_node_s {
     uint64_t supported_features;
 
     ogs_fsm_t sm;                           /* A state machine */
+    bool outbound_handshake_enabled;
     ogs_timer_t *t_establish_interval;      /* timer to retry
                                                to establish peer node */
 
@@ -87,7 +88,7 @@ typedef struct sepp_assoc_s {
     ogs_sbi_client_t *client;
 
     ogs_sbi_request_t *request;
-    ogs_sbi_service_type_e service_type;
+    OpenAPI_service_name_e service_name;
     OpenAPI_nf_type_e requester_nf_type;
 
     ogs_sbi_nf_instance_t *nf_service_producer;

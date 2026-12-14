@@ -225,6 +225,9 @@ ED3(uint8_t spare:2;,
     uint32_t sdf_filter_id;         /* SDF Filter ID */
 
     uint8_t *identifier_node;       /* Pool-Node for Identifier */
+    /* identifier_node is from sess->pf_identifier_pool (5GC) instead of
+     * bearer->pf_identifier_pool (EPC) */
+    bool identifier_in_sess_pool;
     uint8_t *precedence_node;       /* Pool-Node for Precedence */
 
     ogs_ipfw_rule_t ipfw_rule;
@@ -252,6 +255,16 @@ typedef struct smf_bearer_s {
     uint8_t         qfi;            /* 5G Core QFI */
     uint8_t         ebi;            /* EPC EBI */
 
+    /*
+     * Set while a GTP-U Error Indication is being handled for this bearer,
+     * so that repeated Error Indications do not start a second deactivation.
+     * Cleared when the procedure cannot go on - the PFCP deactivation or the
+     * final removal is rejected or times out.  Otherwise the procedure ends
+     * by removing the bearer or the whole PDN connection, which drops the
+     * mark with the context.
+     */
+    bool            ei_deactivation;
+
     uint32_t        pgw_s5u_teid;   /* PGW-S5U TEID */
     ogs_sockaddr_t  *pgw_s5u_addr;  /* PGW-S5U IPv4 */
     ogs_sockaddr_t  *pgw_s5u_addr6; /* PGW-S5U IPv6 */
@@ -274,6 +287,20 @@ typedef struct smf_bearer_s {
     uint8_t num_of_pf_to_delete;
     uint8_t pf_to_delete[OGS_MAX_NUM_OF_FLOW_IN_NAS];
 
+    /*
+     * 5GC network-requested QoS flow binding (smf_qos_flow_binding()):
+     * what this flow needs in the PDU Session Modification being built, so
+     * that a new QoS flow and changes to existing ones can be sent in one
+     * PDU Session Modification Command, one N2 PDU Session Resource Modify
+     * Request Transfer and one PFCP Session Modification Request, each flow
+     * with its own operation (TS 24.501 9.11.4.12/9.11.4.13, TS 38.413
+     * 9.3.4.3, TS 29.244 7.5.4). Valid only while sess->qos_binding_active
+     * and binding_seq == sess->qos_binding_seq.
+     */
+    uint32_t        binding_seq;
+    bool            binding_existing;   /* set up before this binding */
+    uint64_t        binding_flags;      /* TFT_ADD/TFT_REPLACE/QOS_MODIFY */
+
     ogs_pool_id_t   sess_id;
 } smf_bearer_t;
 
@@ -287,6 +314,10 @@ typedef struct smf_sess_s {
 
     ogs_fsm_t       sm;             /* A state machine */
     struct {
+        bool epc_auth_aborted; /* GTP transaction lost; drain pending answers */
+        bool gx_session_created; /* Successful Gx Initial answer */
+        bool gy_session_created; /* Outer Gy success, including MSCC failure */
+        bool s6b_session_created; /* Successful S6b AAA */
         bool gx_ccr_init_in_flight; /* Waiting for Gx CCA */
         uint32_t gx_cca_init_err; /* Gx CCA RXed error code */
         bool gy_ccr_init_in_flight; /* Waiting for Gy CCA */
@@ -331,6 +362,12 @@ typedef struct smf_sess_s {
     char            *s6b_sid;       /* S6b Session ID */
 
     OGS_POOL(pf_precedence_pool, uint8_t);
+    /*
+     * 5GC: packet filter identifiers unique within the PDU session (all QoS
+     * rules), ID 1 held for the default QoS rule's match-all filter.
+     */
+    OGS_POOL(pf_identifier_pool, uint8_t);
+    uint8_t *pf_identifier_default_node;
 
 #define CLEAR_QOS_FLOW_ID(__sESS) \
     do { \
@@ -344,6 +381,7 @@ typedef struct smf_sess_s {
     uint8_t         pti; /* 5GS-NAS : Procedure transaction identity */
     uint8_t         request_type;   /* Request type */
 
+    ogs_event_t     *replacement_create; /* Create waiting for N4 deletion */
     char            *sm_context_ref; /* smContextRef */
     char            *sm_context_status_uri; /* SmContextStatusNotification */
     struct {
@@ -635,6 +673,15 @@ typedef struct smf_sess_s {
         bool data_forwarding_not_possible;
         bool indirect_data_forwarding;
 
+        /*
+         * Delayed PFCP REMOVE of the indirect tunnel after handover
+         * completion. The next handover reuses it as the first step of
+         * replacing the tunnel (ngap_handle_handover_request_ack).
+         * Cleared when that transaction is claimed, answered or timed out,
+         * so it never refers to a transaction that no longer exists.
+         */
+        ogs_pool_id_t indirect_remove_xact_id;
+
         /* NG-U UP Transport Information Saved Temporally */
         uint32_t gnb_n3_teid;
         ogs_ip_t gnb_n3_ip;
@@ -668,6 +715,10 @@ typedef struct smf_sess_s {
 
     ogs_list_t      pdr_to_modify_list;
     ogs_list_t      qos_flow_to_modify_list;
+
+    /* See smf_bearer_t binding_seq */
+    uint32_t        qos_binding_seq;
+    bool            qos_binding_active;
 
     ogs_gtp_node_t  *gnode;
     ogs_pfcp_node_t *pfcp_node;
@@ -744,6 +795,7 @@ uint8_t smf_sess_set_ue_ip(smf_sess_t *sess);
 void smf_sess_set_paging_n1n2message_location(
         smf_sess_t *sess, char *n1n2message_location);
 
+void smf_sess_finish_replacement(smf_sess_t *sess);
 void smf_sess_remove(smf_sess_t *sess);
 void smf_sess_remove_all(smf_ue_t *smf_ue);
 
@@ -807,7 +859,8 @@ smf_pf_t *smf_pf_find_by_flow(
 smf_pf_t *smf_pf_first(smf_bearer_t *bearer);
 smf_pf_t *smf_pf_next(smf_pf_t *pf);
 
-int smf_pco_build(uint8_t *pco_buf, uint8_t *buffer, int length);
+int smf_pco_build(uint8_t *pco_buf, int pco_buf_len,
+        uint8_t *buffer, int length);
 
 void smf_qfi_pool_init(smf_sess_t *sess);
 void smf_qfi_pool_final(smf_sess_t *sess);
@@ -817,6 +870,11 @@ void smf_pf_identifier_pool_final(smf_bearer_t *bearer);
 
 void smf_pf_precedence_pool_init(smf_sess_t *sess);
 void smf_pf_precedence_pool_final(smf_sess_t *sess);
+void smf_sess_pf_identifier_pool_init(smf_sess_t *sess);
+void smf_sess_pf_identifier_pool_final(smf_sess_t *sess);
+
+/* Per-flow view of a 5GC network-requested QoS flow binding */
+bool smf_qos_flow_binding_valid(smf_sess_t *sess, smf_bearer_t *qos_flow);
 
 int smf_integrity_protection_indication_value2enum(const char *value);
 int smf_confidentiality_protection_indication_value2enum(const char *value);

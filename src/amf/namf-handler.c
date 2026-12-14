@@ -40,10 +40,12 @@ int amf_namf_comm_handle_n1_n2_message_transfer(
     ogs_pkbuf_t *ngapbuf = NULL;
 
     char *supi = NULL;
+    char *failure_uri = NULL;
     uint8_t pdu_session_id = OGS_NAS_PDU_SESSION_IDENTITY_UNASSIGNED;
 
     ogs_sbi_message_t sendmsg;
     ogs_sbi_response_t *response = NULL;
+    ogs_sbi_client_t *client = NULL;
 
     OpenAPI_n1_n2_message_transfer_req_data_t *N1N2MessageTransferReqData;
     OpenAPI_n1_n2_message_transfer_rsp_data_t N1N2MessageTransferRspData;
@@ -69,11 +71,17 @@ int amf_namf_comm_handle_n1_n2_message_transfer(
         ogs_error("No PDU Session Identity");
         return OGS_ERROR;
     }
+    if (ogs_pdu_session_id_is_valid(
+            N1N2MessageTransferReqData->pdu_session_id) == false) {
+        ogs_error("Invalid PDU Session Identity [%d]",
+                N1N2MessageTransferReqData->pdu_session_id);
+        return OGS_ERROR;
+    }
     pdu_session_id = N1N2MessageTransferReqData->pdu_session_id;
 
     supi = recvmsg->h.resource.component[1];
-    if (!supi) {
-        ogs_error("No SUPI");
+    if (ogs_supi_is_valid(supi) == false) {
+        ogs_error("Invalid SUPI");
         return OGS_ERROR;
     }
 
@@ -90,6 +98,8 @@ int amf_namf_comm_handle_n1_n2_message_transfer(
         return OGS_ERROR;
     }
 
+    /* TS 29.518 5.2.2.3.2: notify this URI if paging fails. */
+    failure_uri = N1N2MessageTransferReqData->n1n2_failure_txf_notif_uri;
     n1MessageContainer = N1N2MessageTransferReqData->n1_message_container;
     if (n1MessageContainer) {
         n1MessageContent = n1MessageContainer->n1_message_content;
@@ -104,13 +114,6 @@ int amf_namf_comm_handle_n1_n2_message_transfer(
             ogs_error("[%s] No N1 SM Content", amf_ue->supi);
             return OGS_ERROR;
         }
-
-        /*
-         * NOTE : The pkbuf created in the SBI message will be removed
-         *        from ogs_sbi_message_free(), so it must be copied.
-         */
-        n1buf = ogs_pkbuf_copy(n1buf);
-        ogs_assert(n1buf);
     }
 
     n2InfoContainer = N1N2MessageTransferReqData->n2_info_container;
@@ -128,6 +131,10 @@ int amf_namf_comm_handle_n1_n2_message_transfer(
         }
 
         ngapIeType = n2InfoContent->ngap_ie_type;
+        if (!ngapIeType) {
+            ogs_error("[%s] Missing NGAP IE type", amf_ue->supi);
+            return OGS_ERROR;
+        }
 
         ngapData = n2InfoContent->ngap_data;
         if (!ngapData || !ngapData->content_id) {
@@ -147,6 +154,15 @@ int amf_namf_comm_handle_n1_n2_message_transfer(
          */
         n2buf = ogs_pkbuf_copy(n2buf);
         ogs_assert(n2buf);
+    }
+
+    if (n1buf) {
+        /*
+         * NOTE : The pkbuf created in the SBI message will be removed
+         *        from ogs_sbi_message_free(), so it must be copied.
+         */
+        n1buf = ogs_pkbuf_copy(n1buf);
+        ogs_assert(n1buf);
     }
 
     memset(&sendmsg, 0, sizeof(sendmsg));
@@ -223,53 +239,24 @@ int amf_namf_comm_handle_n1_n2_message_transfer(
              *********************************************/
 
             if (CM_IDLE(amf_ue)) {
-                bool rc;
                 ogs_sbi_server_t *server = NULL;
                 ogs_sbi_header_t header;
-                ogs_sbi_client_t *client = NULL;
-                OpenAPI_uri_scheme_e scheme = OpenAPI_uri_scheme_NULL;
-                char *fqdn = NULL;
-                uint16_t fqdn_port = 0;
-                ogs_sockaddr_t *addr = NULL, *addr6 = NULL;
 
-                if (!N1N2MessageTransferReqData->n1n2_failure_txf_notif_uri) {
-                    ogs_error("[%s:%d] No n1-n2-failure-notification-uri",
+                if (!failure_uri) {
+                    ogs_error("[%s:%d] PDU_RES_SETUP_REQ: "
+                            "No n1-n2-failure-notification-uri",
                             amf_ue->supi, sess->psi);
-                    return OGS_ERROR;
+                    goto paging_client_error;
                 }
 
-                rc = ogs_sbi_getaddr_from_uri(
-                        &scheme, &fqdn, &fqdn_port, &addr, &addr6,
-                        N1N2MessageTransferReqData->n1n2_failure_txf_notif_uri);
-                if (rc == false || scheme == OpenAPI_uri_scheme_NULL) {
-                    ogs_error("[%s:%d] Invalid URI [%s]",
-                            amf_ue->supi, sess->psi,
-                            N1N2MessageTransferReqData->
-                                n1n2_failure_txf_notif_uri);
-                    return OGS_ERROR;
-                }
-
-                client = ogs_sbi_client_find(
-                        scheme, fqdn, fqdn_port, addr, addr6);
+                client = ogs_sbi_client_from_uri(failure_uri);
                 if (!client) {
-                    ogs_debug("%s: ogs_sbi_client_add()", OGS_FUNC);
-                    client = ogs_sbi_client_add(
-                            scheme, fqdn, fqdn_port, addr, addr6);
-                    if (!client) {
-                        ogs_error("%s: ogs_sbi_client_add() failed", OGS_FUNC);
-
-                        ogs_free(fqdn);
-                        ogs_freeaddrinfo(addr);
-                        ogs_freeaddrinfo(addr6);
-
-                        return OGS_ERROR;
-                    }
+                    ogs_error("[%s:%d] PDU_RES_SETUP_REQ: "
+                            "No paging client for URI [%s]",
+                            amf_ue->supi, sess->psi, failure_uri);
+                    goto paging_client_error;
                 }
                 OGS_SBI_SETUP_CLIENT(&sess->paging, client);
-
-                ogs_free(fqdn);
-                ogs_freeaddrinfo(addr);
-                ogs_freeaddrinfo(addr6);
 
                 status = OGS_SBI_HTTP_STATUS_ACCEPTED;
                 N1N2MessageTransferRspData.cause =
@@ -280,7 +267,9 @@ int amf_namf_comm_handle_n1_n2_message_transfer(
                 ogs_assert(server);
 
                 memset(&header, 0, sizeof(header));
-                header.service.name = (char *)OGS_SBI_SERVICE_NAME_NAMF_COMM;
+                header.service.name =
+                    OpenAPI_service_name_ToString(
+                            OpenAPI_service_name_namf_comm);
                 header.api.version = (char *)OGS_SBI_API_V1;
                 header.resource.component[0] =
                     (char *)OGS_SBI_RESOURCE_NAME_UE_CONTEXTS;
@@ -292,9 +281,8 @@ int amf_namf_comm_handle_n1_n2_message_transfer(
                 sendmsg.http.location = ogs_sbi_server_uri(server, &header);
 
                 /* Store Paging Info */
-                AMF_SESS_STORE_PAGING_INFO(
-                    sess, sendmsg.http.location,
-                    N1N2MessageTransferReqData->n1n2_failure_txf_notif_uri);
+                AMF_SESS_STORE_PAGING_INFO(sess, sendmsg.http.location,
+                        failure_uri);
 
                 /* Store N2 Transfer message */
                 AMF_SESS_STORE_N2_TRANSFER(
@@ -333,6 +321,17 @@ int amf_namf_comm_handle_n1_n2_message_transfer(
             ogs_sbi_server_t *server = NULL;
             ogs_sbi_header_t header;
 
+            if (failure_uri) {
+                client = ogs_sbi_client_from_uri(failure_uri);
+                if (!client) {
+                    ogs_error("[%s:%d] PDU_RES_MOD_REQ: "
+                            "No paging client for URI [%s]",
+                            amf_ue->supi, sess->psi, failure_uri);
+                    goto paging_client_error;
+                }
+                OGS_SBI_SETUP_CLIENT(&sess->paging, client);
+            }
+
             status = OGS_SBI_HTTP_STATUS_ACCEPTED;
             N1N2MessageTransferRspData.cause =
                 OpenAPI_n1_n2_message_transfer_cause_ATTEMPTING_TO_REACH_UE;
@@ -342,7 +341,9 @@ int amf_namf_comm_handle_n1_n2_message_transfer(
             ogs_assert(server);
 
             memset(&header, 0, sizeof(header));
-            header.service.name = (char *)OGS_SBI_SERVICE_NAME_NAMF_COMM;
+            header.service.name =
+                OpenAPI_service_name_ToString(
+                        OpenAPI_service_name_namf_comm);
             header.api.version = (char *)OGS_SBI_API_V1;
             header.resource.component[0] =
                 (char *)OGS_SBI_RESOURCE_NAME_UE_CONTEXTS;
@@ -354,7 +355,8 @@ int amf_namf_comm_handle_n1_n2_message_transfer(
             sendmsg.http.location = ogs_sbi_server_uri(server, &header);
 
             /* Store Paging Info */
-            AMF_SESS_STORE_PAGING_INFO(sess, sendmsg.http.location, NULL);
+            AMF_SESS_STORE_PAGING_INFO(sess, sendmsg.http.location,
+                    failure_uri);
 
             /* Store 5GSM Message */
             AMF_SESS_STORE_5GSM_MESSAGE(sess,
@@ -385,15 +387,55 @@ int amf_namf_comm_handle_n1_n2_message_transfer(
 
         break;
 
-    case OpenAPI_ngap_ie_type_PDU_RES_REL_CMD:
-        if (!n2buf) {
-            ogs_error("[%s] No N2 SM Content", amf_ue->supi);
+    case OpenAPI_ngap_ie_type_NULL: {
+        uint8_t type;
+
+        if (!n1buf) {
+            ogs_error("[%s] No N1 SM Content", amf_ue->supi);
             return OGS_ERROR;
         }
 
+        type = nas_5gsm_message_type(n1buf, sess->psi);
+        if (n1MessageContainer->n1_message_class != OpenAPI_n1_message_class_SM ||
+            (type != OGS_NAS_5GS_PDU_SESSION_ESTABLISHMENT_REJECT &&
+             type != OGS_NAS_5GS_PDU_SESSION_RELEASE_COMMAND)) {
+            ogs_error("[%s:%d] Unexpected N1-only message [%d]",
+                    amf_ue->supi, sess->psi, type);
+            ogs_pkbuf_free(n1buf);
+            return OGS_ERROR;
+        }
+
+        if (type == OGS_NAS_5GS_PDU_SESSION_ESTABLISHMENT_REJECT) {
+            ogs_error("[%d:%d] PDU session establishment reject",
+                    sess->psi, sess->pti);
+
+            ran_ue = ran_ue_find_by_id(sess->ran_ue_id);
+            if (ran_ue) {
+                r = nas_5gs_send_gsm_reject(ran_ue, sess,
+                        OGS_NAS_PAYLOAD_CONTAINER_N1_SM_INFORMATION, n1buf);
+                ogs_expect(r == OGS_OK);
+                ogs_assert(r != OGS_ERROR);
+            } else {
+                ogs_pkbuf_free(n1buf);
+            }
+            amf_sess_remove(sess);
+            break;
+        }
+    }
+        OGS_GNUC_FALLTHROUGH;
+    case OpenAPI_ngap_ie_type_PDU_RES_REL_CMD:
         if (CM_IDLE(amf_ue)) {
             if (N1N2MessageTransferReqData->is_skip_ind == true &&
                 N1N2MessageTransferReqData->skip_ind == true) {
+
+                /* A skipped NAS Release Command has no UE or RAN reply.
+                 * The SMF's RELEASED notification completes the release.
+                 * An N2-only release for user-plane recovery keeps the session. */
+                if (nas_5gsm_message_type(n1buf, sess->psi) ==
+                        OGS_NAS_5GS_PDU_SESSION_RELEASE_COMMAND) {
+                    sess->n1_released = true;
+                    sess->n2_released = true;
+                }
 
                 if (n1buf)
                     ogs_pkbuf_free(n1buf);
@@ -407,6 +449,17 @@ int amf_namf_comm_handle_n1_n2_message_transfer(
                 ogs_sbi_server_t *server = NULL;
                 ogs_sbi_header_t header;
 
+                if (failure_uri) {
+                    client = ogs_sbi_client_from_uri(failure_uri);
+                    if (!client) {
+                        ogs_error("[%s:%d] PDU_RES_REL_CMD: "
+                                "No paging client for URI [%s]",
+                                amf_ue->supi, sess->psi, failure_uri);
+                        goto paging_client_error;
+                    }
+                    OGS_SBI_SETUP_CLIENT(&sess->paging, client);
+                }
+
                 status = OGS_SBI_HTTP_STATUS_ACCEPTED;
                 N1N2MessageTransferRspData.cause =
                     OpenAPI_n1_n2_message_transfer_cause_ATTEMPTING_TO_REACH_UE;
@@ -416,7 +469,9 @@ int amf_namf_comm_handle_n1_n2_message_transfer(
                 ogs_assert(server);
 
                 memset(&header, 0, sizeof(header));
-                header.service.name = (char *)OGS_SBI_SERVICE_NAME_NAMF_COMM;
+                header.service.name =
+                    OpenAPI_service_name_ToString(
+                            OpenAPI_service_name_namf_comm);
                 header.api.version = (char *)OGS_SBI_API_V1;
                 header.resource.component[0] =
                     (char *)OGS_SBI_RESOURCE_NAME_UE_CONTEXTS;
@@ -428,7 +483,8 @@ int amf_namf_comm_handle_n1_n2_message_transfer(
                 sendmsg.http.location = ogs_sbi_server_uri(server, &header);
 
                 /* Store Paging Info */
-                AMF_SESS_STORE_PAGING_INFO(sess, sendmsg.http.location, NULL);
+                AMF_SESS_STORE_PAGING_INFO(sess, sendmsg.http.location,
+                        failure_uri);
 
                 /* Store 5GSM Message */
                 AMF_SESS_STORE_5GSM_MESSAGE(sess,
@@ -458,40 +514,10 @@ int amf_namf_comm_handle_n1_n2_message_transfer(
         }
         break;
 
-    case OpenAPI_ngap_ie_type_NULL:
-        /*
-         * No n2InfoContainer. According to TS23.502, this means that SMF has
-         * encountered an error and is rejecting the session.
-         *
-         * TS23.502
-         * 6.3.1.7 4.3.2.2 UE Requested PDU Session Establishment
-         * p100
-         * 11.  ...
-         * If the PDU session establishment failed anywhere between step 5
-         * and step 11, then the Namf_Communication_N1N2MessageTransfer
-         * request shall include the N1 SM container with a PDU Session
-         * Establishment Reject message ...
-         */
-        if (!n1buf) {
-            ogs_error("[%s] No N1 SM Content", amf_ue->supi);
-            return OGS_ERROR;
-        }
-
-        ogs_error("[%d:%d] PDU session establishment reject",
-                sess->psi, sess->pti);
-
-        r = nas_5gs_send_gsm_reject(
-                ran_ue_find_by_id(sess->ran_ue_id), sess,
-                OGS_NAS_PAYLOAD_CONTAINER_N1_SM_INFORMATION, n1buf);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-
-        amf_sess_remove(sess);
-        break;
-
     default:
-        ogs_error("Not implemented ngapIeType[%d]", ngapIeType);
-        ogs_assert_if_reached();
+        ogs_error("Unsupported ngapIeType[%d]", ngapIeType);
+        status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
+        break;
     }
 
     response = ogs_sbi_build_response(&sendmsg, status);
@@ -502,6 +528,13 @@ int amf_namf_comm_handle_n1_n2_message_transfer(
         ogs_free(sendmsg.http.location);
 
     return OGS_OK;
+
+paging_client_error:
+    if (n1buf)
+        ogs_pkbuf_free(n1buf);
+    if (n2buf)
+        ogs_pkbuf_free(n2buf);
+    return OGS_ERROR;
 }
 
 int amf_namf_callback_handle_sm_context_status(
@@ -512,7 +545,7 @@ int amf_namf_callback_handle_sm_context_status(
     amf_ue_t *amf_ue = NULL;
     amf_sess_t *sess = NULL;
 
-    uint8_t pdu_session_identity;
+    int pdu_session_identity;
 
     ogs_sbi_message_t sendmsg;
     ogs_sbi_response_t *response = NULL;
@@ -523,9 +556,9 @@ int amf_namf_callback_handle_sm_context_status(
     ogs_assert(stream);
     ogs_assert(recvmsg);
 
-    if (!recvmsg->h.resource.component[0]) {
+    if (ogs_supi_is_valid(recvmsg->h.resource.component[0]) == false) {
         status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
-        ogs_error("No SUPI");
+        ogs_error("Invalid SUPI");
         goto cleanup;
     }
 
@@ -542,10 +575,12 @@ int amf_namf_callback_handle_sm_context_status(
         goto cleanup;
     }
 
-    pdu_session_identity = atoi(recvmsg->h.resource.component[2]);
-    if (pdu_session_identity == OGS_NAS_PDU_SESSION_IDENTITY_UNASSIGNED) {
+    pdu_session_identity = ogs_pdu_session_id_from_string(
+            recvmsg->h.resource.component[2]);
+    if (ogs_pdu_session_id_is_valid(pdu_session_identity) == false) {
         status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
-        ogs_error("[%s] PDU Session Identity is unassigned", amf_ue->supi);
+        ogs_error("[%s] Invalid PDU Session Identity [%s]",
+                amf_ue->supi, recvmsg->h.resource.component[2]);
         goto cleanup;
     }
 
@@ -624,9 +659,9 @@ int amf_namf_callback_handle_dereg_notify(
     ogs_assert(stream);
     ogs_assert(recvmsg);
 
-    if (!recvmsg->h.resource.component[0]) {
+    if (ogs_supi_is_valid(recvmsg->h.resource.component[0]) == false) {
         status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
-        ogs_error("No SUPI");
+        ogs_error("Invalid SUPI");
         goto cleanup;
     }
 
@@ -706,14 +741,14 @@ int amf_namf_callback_handle_dereg_notify(
 
     if (UDM_SDM_SUBSCRIBED(amf_ue)) {
         r = amf_ue_sbi_discover_and_send(
-                OGS_SBI_SERVICE_TYPE_NUDM_SDM, NULL,
+                OpenAPI_service_name_nudm_sdm, NULL,
                 amf_nudm_sdm_build_subscription_delete,
                 amf_ue, state, NULL);
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
     } else if (PCF_AM_POLICY_ASSOCIATED(amf_ue)) {
         r = amf_ue_sbi_discover_and_send(
-                OGS_SBI_SERVICE_TYPE_NPCF_AM_POLICY_CONTROL,
+                OpenAPI_service_name_npcf_am_policy_control,
                 NULL,
                 amf_npcf_am_policy_control_build_delete,
                 amf_ue, state, NULL);
@@ -897,22 +932,32 @@ static int update_ambr_check_obj(cJSON *obj, ogs_bitrate_t *ambr,
 static int update_ambr(OpenAPI_change_item_t *item_change,
                        ogs_bitrate_t *ambr, bool *ambr_changed)
 {
-    cJSON* json = item_change->new_value->json;
+    cJSON *json = NULL;
 
     if (!item_change->path) {
+        ogs_error("No 'path' field present");
         return OGS_ERROR;
     }
 
     switch (item_change->op) {
     case OpenAPI_change_type_REPLACE:
     case OpenAPI_change_type_ADD:
+        if (!item_change->new_value || !item_change->new_value->json) {
+            ogs_error("No 'new_value' field present");
+            return OGS_ERROR;
+        }
+
+        json = item_change->new_value->json;
+
         if (!strcmp(item_change->path, "")) {
             if (!cJSON_IsObject(json)) {
                 ogs_error("Invalid type of am-data");
+                return OGS_ERROR;
             }
             return update_ambr_check_obj(
-                cJSON_GetObjectItemCaseSensitive(json, "subscribedUeAmbr"),
-                ambr, ambr_changed);
+                    cJSON_GetObjectItemCaseSensitive(
+                        json, "subscribedUeAmbr"),
+                    ambr, ambr_changed);
         } else if (!strcmp(item_change->path, "/subscribedUeAmbr")) {
             return update_ambr_check_obj(json, ambr, ambr_changed);
         } else if (!strcmp(item_change->path, "/subscribedUeAmbr/uplink")) {
@@ -922,12 +967,12 @@ static int update_ambr(OpenAPI_change_item_t *item_change,
         }
         return OGS_OK;
 
-
     case OpenAPI_change_type__REMOVE:
         if (!strcmp(item_change->path, "/subscribedUeAmbr")) {
-            update_ambr_check_obj(NULL, ambr, ambr_changed);
+            return update_ambr_check_obj(NULL, ambr, ambr_changed);
         }
         return OGS_OK;
+
     default:
         return OGS_OK;
     }
@@ -946,6 +991,9 @@ int amf_namf_callback_handle_sdm_data_change_notify(
     OpenAPI_modification_notification_t *ModificationNotification;
     OpenAPI_lnode_t *node;
 
+    ogs_sbi_message_t message;
+    ogs_sbi_header_t header;
+
     char *ueid = NULL;
     char *res_name = NULL;
 
@@ -953,6 +1001,8 @@ int amf_namf_callback_handle_sdm_data_change_notify(
 
     ogs_assert(stream);
     ogs_assert(recvmsg);
+
+    memset(&header, 0, sizeof(header));
 
     ModificationNotification = recvmsg->ModificationNotification;
     if (!ModificationNotification) {
@@ -964,12 +1014,24 @@ int amf_namf_callback_handle_sdm_data_change_notify(
     OpenAPI_list_for_each(ModificationNotification->notify_items, node) {
         OpenAPI_notify_item_t *item = node->data;
 
-        char *saveptr = NULL;
-
-        ueid = ogs_sbi_parse_uri(item->resource_id, "/", &saveptr);
-        if (!ueid) {
+        header.uri = item->resource_id;
+        if (ogs_sbi_parse_header(&message, &header) != OGS_OK) {
             status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
-            ogs_error("[%s] No UeId", item->resource_id);
+            ogs_error("[%s] Cannot parse resourceId", item->resource_id);
+            goto cleanup;
+        }
+
+        if (ogs_sbi_service_name_id_from_string(message.h.service.name) !=
+                OpenAPI_service_name_nudm_sdm) {
+            status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
+            ogs_error("[%s] Invalid Service Name", item->resource_id);
+            goto cleanup;
+        }
+
+        ueid = message.h.resource.component[0];
+        if (ogs_supi_is_valid(ueid) == false) {
+            status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
+            ogs_error("[%s] Invalid SUPI", item->resource_id);
             goto cleanup;
         }
 
@@ -980,7 +1042,7 @@ int amf_namf_callback_handle_sdm_data_change_notify(
             goto cleanup;
         }
 
-        res_name = ogs_sbi_parse_uri(NULL, "/", &saveptr);
+        res_name = message.h.resource.component[1];
         if (!res_name) {
             status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
             ogs_error("[%s] No Resource Name", item->resource_id);
@@ -1007,11 +1069,8 @@ int amf_namf_callback_handle_sdm_data_change_notify(
             goto cleanup;
         END
 
-        ogs_free(ueid);
-        ogs_free(res_name);
-
-        ueid = NULL;
-        res_name = NULL;
+        ogs_sbi_header_free(&header);
+        memset(&header, 0, sizeof(header));
     }
 
     if (amf_ue) {
@@ -1048,14 +1107,14 @@ int amf_namf_callback_handle_sdm_data_change_notify(
 
             if (UDM_SDM_SUBSCRIBED(amf_ue)) {
                 r = amf_ue_sbi_discover_and_send(
-                        OGS_SBI_SERVICE_TYPE_NUDM_SDM, NULL,
+                        OpenAPI_service_name_nudm_sdm, NULL,
                         amf_nudm_sdm_build_subscription_delete,
                         amf_ue, state, NULL);
                 ogs_expect(r == OGS_OK);
                 ogs_assert(r != OGS_ERROR);
             } else if (PCF_AM_POLICY_ASSOCIATED(amf_ue)) {
                 r = amf_ue_sbi_discover_and_send(
-                        OGS_SBI_SERVICE_TYPE_NPCF_AM_POLICY_CONTROL,
+                        OpenAPI_service_name_npcf_am_policy_control,
                         NULL,
                         amf_npcf_am_policy_control_build_delete,
                         amf_ue, state, NULL);
@@ -1076,10 +1135,7 @@ int amf_namf_callback_handle_sdm_data_change_notify(
     }
 
 cleanup:
-    if (ueid)
-        ogs_free(ueid);
-    if (res_name)
-        ogs_free(res_name);
+    ogs_sbi_header_free(&header);
 
     memset(&sendmsg, 0, sizeof(sendmsg));
 
@@ -1112,18 +1168,14 @@ int amf_namf_comm_handle_ue_context_transfer_request(
     OpenAPI_pdu_session_context_t *PduSessionContext = NULL;
     OpenAPI_lnode_t *node = NULL;
     OpenAPI_ue_context_t UeContext;
-    OpenAPI_seaf_data_t SeafData;
-    OpenAPI_ng_ksi_t Ng_ksi;
-    OpenAPI_key_amf_t Key_amf;
-    OpenAPI_sc_type_e Tsc_type;
 
+    OpenAPI_ue_context_transfer_req_data_t *UeContextTransferReqData = NULL;
     OpenAPI_ue_context_transfer_rsp_data_t UeContextTransferRspData;
 
     ogs_sbi_nf_instance_t *pcf_nf_instance = NULL;
 
     char *encoded_gmm_capability = NULL;
     int status = OGS_SBI_HTTP_STATUS_OK;
-    char hxkamf_string[OGS_KEYSTRLEN(OGS_SHA256_DIGEST_SIZE)];
     char *strerror = NULL;
 
     ogs_assert(stream);
@@ -1147,6 +1199,14 @@ int amf_namf_comm_handle_ue_context_transfer_request(
         status = OGS_SBI_HTTP_STATUS_NOT_FOUND;
         strerror = ogs_msprintf("Cannot find Context ID [%s]",
                 recvmsg->h.resource.component[1]);
+        goto cleanup;
+    }
+
+    UeContextTransferReqData = recvmsg->UeContextTransferReqData;
+    if (!UeContextTransferReqData) {
+        status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
+        strerror = ogs_msprintf("[%s] No UeContextTransferReqData",
+                amf_ue->supi ? amf_ue->supi : recvmsg->h.resource.component[1]);
         goto cleanup;
     }
 
@@ -1182,34 +1242,20 @@ int amf_namf_comm_handle_ue_context_transfer_request(
         UeContext.sub_ue_ambr = UeAmbr;
     }
 
-    if ((amf_ue->nas.ue.ksi != 0) && (amf_ue->nas.ue.tsc != 0)) {
-        memset(&SeafData, 0, sizeof(SeafData));
-        Tsc_type = (amf_ue->nas.ue.tsc == 0) ?
-            OpenAPI_sc_type_NATIVE : OpenAPI_sc_type_MAPPED;
-
-        memset(&Ng_ksi, 0, sizeof(Ng_ksi));
-        SeafData.ng_ksi = &Ng_ksi;
-        Ng_ksi.tsc = Tsc_type;
-        Ng_ksi.ksi = (int)amf_ue->nas.ue.ksi;
-
-        memset(&Key_amf, 0, sizeof(Key_amf));
-        SeafData.key_amf = &Key_amf;
-        OpenAPI_key_amf_type_e temp_key_type =
-                (OpenAPI_key_amf_type_e)OpenAPI_key_amf_type_KAMF;
-        Key_amf.key_type = temp_key_type;
-        ogs_hex_to_ascii(amf_ue->kamf, sizeof(amf_ue->kamf),
-                hxkamf_string, sizeof(hxkamf_string));
-        Key_amf.key_val = hxkamf_string;
-        UeContext.seaf_data = &SeafData;
-    }
+    /*
+     * TODO: Validate the transfer request and forwarded Registration Request
+     * before exporting SEAF key material. Local context validity alone does
+     * not authorize its disclosure. Omit seafData until that is implemented;
+     * the receiving Open5GS AMF performs fresh authentication after transfer.
+     */
 
     encoded_gmm_capability =
         amf_namf_comm_base64_encode_5gmm_capability(amf_ue);
     UeContext._5g_mm_capability = encoded_gmm_capability;
 
     pcf_nf_instance = OGS_SBI_GET_NF_INSTANCE(
-            amf_ue->sbi.service_type_array[
-            OGS_SBI_SERVICE_TYPE_NPCF_AM_POLICY_CONTROL]);
+            amf_ue->sbi.service_name_array[
+            OpenAPI_service_name_npcf_am_policy_control]);
     if (pcf_nf_instance) {
         UeContext.pcf_id = pcf_nf_instance->id;
     } else {
@@ -1222,7 +1268,7 @@ int amf_namf_comm_handle_ue_context_transfer_request(
     MmContextList = amf_namf_comm_encode_ue_mm_context_list(amf_ue);
     UeContext.mm_context_list = MmContextList;
 
-    if (recvmsg->UeContextTransferReqData->reason ==
+    if (UeContextTransferReqData->reason ==
             OpenAPI_transfer_reason_MOBI_REG) {
         SessionContextList =
 	            amf_namf_comm_encode_ue_session_context_list(amf_ue);
@@ -1317,8 +1363,8 @@ int amf_namf_comm_handle_ue_context_transfer_response(
 
     UeContext = recvmsg->UeContextTransferRspData->ue_context;
 
-    if (!UeContext->supi) {
-        ogs_error("No SUPI");
+    if (ogs_supi_is_valid(UeContext->supi) == false) {
+        ogs_error("Invalid SUPI");
         return OGS_ERROR;
     }
 
@@ -1342,10 +1388,10 @@ int amf_namf_comm_handle_ue_context_transfer_response(
 
     if (UeContext->seaf_data) {
         if (UeContext->seaf_data->ng_ksi->tsc != OpenAPI_sc_type_NULL) {
-            amf_ue->nas.ue.tsc =
+            amf_ue->nas.amf.tsc =
                 (UeContext->seaf_data->ng_ksi->tsc ==
                  OpenAPI_sc_type_NATIVE) ? 0 : 1;
-            amf_ue->nas.ue.ksi = (uint8_t)UeContext->seaf_data->ng_ksi->ksi;
+            amf_ue->nas.amf.ksi = (uint8_t)UeContext->seaf_data->ng_ksi->ksi;
 
             ogs_ascii_to_hex(
                 UeContext->seaf_data->key_amf->key_val,
@@ -1395,10 +1441,9 @@ static char *amf_namf_comm_base64_encode_ue_security_capability(
     char *enc = NULL;
     int enc_len = 0;
 
-    char num_of_octets =
+    int num_of_octets =
             ue_security_capability.length +
-            sizeof(ue_security_capability.length) +
-            sizeof((uint8_t)OGS_NAS_5GS_REGISTRATION_REQUEST_UE_SECURITY_CAPABILITY_TYPE);
+            sizeof(ue_security_capability.length);
     /*
      * size [sizeof(ue_security_capability) + 1] is a sum of lengths:
      *        ue_security_capability (9 octets) +
@@ -1406,10 +1451,9 @@ static char *amf_namf_comm_base64_encode_ue_security_capability(
      */
     char security_octets_string[sizeof(ue_security_capability) + 1];
 
-    /* Security guarantee */
-    num_of_octets = ogs_min(
-            num_of_octets, sizeof(ue_security_capability) + 1);
-    enc_len = ogs_base64_encode_len(num_of_octets);
+    /* Security guarantee: the IE is copied after the type octet */
+    num_of_octets = ogs_min(num_of_octets, (int)sizeof(ue_security_capability));
+    enc_len = ogs_base64_encoded_size(num_of_octets + 1);
 
     enc = ogs_calloc(1, enc_len);
     ogs_assert(enc);
@@ -1417,7 +1461,8 @@ static char *amf_namf_comm_base64_encode_ue_security_capability(
     security_octets_string[0] = (uint8_t)
         OGS_NAS_5GS_REGISTRATION_REQUEST_UE_SECURITY_CAPABILITY_TYPE;
     memcpy(security_octets_string + 1, &ue_security_capability, num_of_octets);
-    ogs_base64_encode(enc , security_octets_string, num_of_octets);
+    ogs_assert(ogs_base64_encode_from_buffer(enc, enc_len,
+            (const uint8_t *)security_octets_string, num_of_octets + 1) > 0);
 
     return enc;
 }
@@ -1451,7 +1496,7 @@ static char *amf_namf_comm_base64_encode_5gmm_capability(amf_ue_t *amf_ue)
     num_of_octets = ogs_min(
             num_of_octets, sizeof(ogs_nas_5gmm_capability_t) + 1);
 
-    enc_len = ogs_base64_encode_len(num_of_octets);
+    enc_len = ogs_base64_encoded_size(num_of_octets);
     enc = ogs_calloc(1, enc_len);
     ogs_assert(enc);
 
@@ -1460,7 +1505,8 @@ static char *amf_namf_comm_base64_encode_5gmm_capability(amf_ue_t *amf_ue)
             (uint8_t)OGS_NAS_5GS_REGISTRATION_REQUEST_5GMM_CAPABILITY_TYPE;
     memcpy(gmm_capability_octets_string + 1,
             &nas_gmm_capability, num_of_octets);
-    ogs_base64_encode(enc, gmm_capability_octets_string, num_of_octets);
+    ogs_assert(ogs_base64_encode_from_buffer(enc, enc_len,
+            (const uint8_t *)gmm_capability_octets_string, num_of_octets) > 0);
 
     return enc;
 }
@@ -1601,9 +1647,11 @@ static ogs_nas_5gmm_capability_t
             (char*) ogs_calloc(sizeof(gmm_capability) + 1, sizeof(char));
     ogs_assert(gmm_capability_octets_string);
 
-    len = ogs_base64_decode(gmm_capability_octets_string, encoded);
+    len = ogs_base64_decode_to_buffer(
+            (uint8_t *)gmm_capability_octets_string,
+            sizeof(gmm_capability) + 1, encoded);
 
-    if (len == 0)
+    if (len <= 0)
         ogs_error("Gmm capability not decoded");
 
     ogs_assert(sizeof(gmm_capability_octets_string) <=
@@ -1637,7 +1685,9 @@ static ogs_nas_ue_security_capability_t
             (char*) ogs_calloc(sizeof(ue_security_capability) + 1, sizeof(char));
     ogs_assert(ue_security_capability_octets_string);
 
-    ogs_base64_decode(ue_security_capability_octets_string, encoded);
+    ogs_base64_decode_to_buffer(
+            (uint8_t *)ue_security_capability_octets_string,
+            sizeof(ue_security_capability) + 1, encoded);
 
     ogs_assert(sizeof(ue_security_capability_octets_string) <=
             sizeof(ogs_nas_ue_security_capability_t) + 1);
@@ -1674,6 +1724,10 @@ static void amf_namf_comm_decode_ue_mm_context_list(
         int num_of_nssai_mapping = 0;
 
         MmContext = node->data;
+        if (!MmContext) {
+            ogs_error("No MmContext");
+            continue;
+        }
 
         AllowedNssaiList = MmContext->allowed_nssai;
         NssaiMappingList = MmContext->nssai_mapping_list;
@@ -1681,7 +1735,16 @@ static void amf_namf_comm_decode_ue_mm_context_list(
         OpenAPI_list_for_each(AllowedNssaiList, node1) {
             OpenAPI_snssai_t *AllowedNssai = node1->data;
 
-            ogs_assert(num_of_s_nssai < OGS_MAX_NUM_OF_SLICE);
+            if (!AllowedNssai) {
+                ogs_error("No allowedNssai");
+                continue;
+            }
+
+            if (num_of_s_nssai >= OGS_MAX_NUM_OF_SLICE) {
+                ogs_error("Too many allowedNssai [%d:%d]",
+                        num_of_s_nssai + 1, OGS_MAX_NUM_OF_SLICE);
+                break;
+            }
 
             amf_ue->allowed_nssai.s_nssai[num_of_s_nssai].sst =
                     (uint8_t)AllowedNssai->sst;
@@ -1694,9 +1757,24 @@ static void amf_namf_comm_decode_ue_mm_context_list(
 
         OpenAPI_list_for_each(NssaiMappingList, node1) {
             OpenAPI_nssai_mapping_t *NssaiMapping = node1->data;
-            OpenAPI_snssai_t *HSnssai = NssaiMapping->h_snssai;
+            OpenAPI_snssai_t *HSnssai = NULL;
 
-            ogs_assert(num_of_nssai_mapping < OGS_MAX_NUM_OF_SLICE);
+            if (!NssaiMapping) {
+                ogs_error("No nssaiMapping");
+                continue;
+            }
+
+            HSnssai = NssaiMapping->h_snssai;
+            if (!HSnssai) {
+                ogs_error("No hSnssai in nssaiMappingList");
+                continue;
+            }
+
+            if (num_of_nssai_mapping >= OGS_MAX_NUM_OF_SLICE) {
+                ogs_error("Too many nssaiMappingList [%d:%d]",
+                        num_of_nssai_mapping + 1, OGS_MAX_NUM_OF_SLICE);
+                break;
+            }
 
             amf_ue->allowed_nssai.s_nssai[num_of_nssai_mapping].
                     mapped_hplmn_sst = HSnssai->sst;
@@ -1712,6 +1790,7 @@ static void amf_namf_comm_decode_ue_mm_context_list(
                     MmContext->ue_security_capability);
         }
     }
+
 }
 
 static void amf_namf_comm_decode_ue_session_context_list(
@@ -1734,6 +1813,13 @@ static void amf_namf_comm_decode_ue_session_context_list(
         char *fqdn = NULL;
         uint16_t fqdn_port = 0;
         ogs_sockaddr_t *addr = NULL, *addr6 = NULL;
+
+        if (ogs_pdu_session_id_is_valid(
+                PduSessionContext->pdu_session_id) == false) {
+            ogs_error("Invalid PDU Session Identity [PSI:%d]",
+                    PduSessionContext->pdu_session_id);
+            continue;
+        }
 
         if (!PduSessionContext->sm_context_ref) {
             ogs_error("No smContextRef [PSI:%d]",
@@ -1777,14 +1863,11 @@ static void amf_namf_comm_decode_ue_session_context_list(
             continue;
         }
 
-        sess = amf_sess_add(amf_ue, PduSessionContext->pdu_session_id);
-        ogs_assert(sess);
-
         rc = ogs_sbi_getaddr_from_uri(
                 &scheme, &fqdn, &fqdn_port, &addr, &addr6, header.uri);
         if (rc == false || scheme == OpenAPI_uri_scheme_NULL) {
             ogs_error("[%s:%d] Invalid URI [%s]",
-                    amf_ue->supi, sess->psi, header.uri);
+                    amf_ue->supi, PduSessionContext->pdu_session_id, header.uri);
 
             ogs_sbi_header_free(&header);
             continue;
@@ -1792,11 +1875,12 @@ static void amf_namf_comm_decode_ue_session_context_list(
 
         client = ogs_sbi_client_find(scheme, fqdn, fqdn_port, addr, addr6);
         if (!client) {
-            ogs_debug("[%s:%d] ogs_sbi_client_add()", amf_ue->supi, sess->psi);
+            ogs_debug("[%s:%d] ogs_sbi_client_add()",
+                    amf_ue->supi, PduSessionContext->pdu_session_id);
             client = ogs_sbi_client_add(scheme, fqdn, fqdn_port, addr, addr6);
             if (!client) {
                 ogs_error("[%s:%d] ogs_sbi_client_add() failed",
-                        amf_ue->supi, sess->psi);
+                        amf_ue->supi, PduSessionContext->pdu_session_id);
 
                 ogs_sbi_header_free(&header);
 
@@ -1807,6 +1891,10 @@ static void amf_namf_comm_decode_ue_session_context_list(
                 continue;
             }
         }
+
+        sess = amf_sess_add(amf_ue, PduSessionContext->pdu_session_id);
+        ogs_assert(sess);
+
         OGS_SBI_SETUP_CLIENT(&sess->sm_context, client);
 
         ogs_free(fqdn);
@@ -1840,8 +1928,7 @@ int amf_namf_comm_handle_registration_status_update_request(
     ran_ue_t *ran_ue = NULL;
     amf_sess_t *sess = NULL;
 
-    OpenAPI_ue_reg_status_update_req_data_t *UeRegStatusUpdateReqData =
-            recvmsg->UeRegStatusUpdateReqData;
+    OpenAPI_ue_reg_status_update_req_data_t *UeRegStatusUpdateReqData = NULL;
     OpenAPI_ue_reg_status_update_rsp_data_t UeRegStatusUpdateRspData;
 
     int status = 0;
@@ -1860,6 +1947,14 @@ int amf_namf_comm_handle_registration_status_update_request(
         status = OGS_SBI_HTTP_STATUS_NOT_FOUND;
         strerror = ogs_msprintf("Cannot find Context ID [%s]",
                 recvmsg->h.resource.component[1]);
+        goto cleanup;
+    }
+
+    UeRegStatusUpdateReqData = recvmsg->UeRegStatusUpdateReqData;
+    if (!UeRegStatusUpdateReqData) {
+        status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
+        strerror = ogs_msprintf("[%s] No UeRegStatusUpdateReqData",
+                amf_ue->supi ? amf_ue->supi : recvmsg->h.resource.component[1]);
         goto cleanup;
     }
 
@@ -1886,30 +1981,31 @@ int amf_namf_comm_handle_registration_status_update_request(
     */
         UeRegStatusUpdateRspData.reg_status_transfer_complete = 1;
 
-        ran_ue = ran_ue_find_by_id(amf_ue->ran_ue_id);
+        if (UeRegStatusUpdateReqData->to_release_session_list) {
+            OpenAPI_lnode_t *node = NULL;
 
-        if (ran_ue) {
-            if (UeRegStatusUpdateReqData->to_release_session_list) {
-                OpenAPI_lnode_t *node = NULL;
-                OpenAPI_list_for_each(UeRegStatusUpdateReqData->to_release_session_list, node) {
-                    /* A double must be read */
-                    uint8_t psi = *(double *)node->data;
-                    sess = amf_sess_find_by_psi(amf_ue, psi);
-                    if (SESSION_CONTEXT_IN_SMF(sess)) {
-                        amf_nsmf_pdusession_sm_context_param_t param;
+            /* ReleaseSMContext goes to the SMF even when the UE is CM-IDLE
+             * and the source AMF has no RAN UE context. */
+            ran_ue = ran_ue_find_by_id(amf_ue->ran_ue_id);
+            OpenAPI_list_for_each(
+                    UeRegStatusUpdateReqData->to_release_session_list, node) {
+                /* A double must be read */
+                uint8_t psi = *(double *)node->data;
+                sess = amf_sess_find_by_psi(amf_ue, psi);
+                if (SESSION_CONTEXT_IN_SMF(sess)) {
+                    amf_nsmf_pdusession_sm_context_param_t param;
 
-                        memset(&param, 0, sizeof(param));
-                        param.ue_location = true;
-                        param.ue_timezone = true;
+                    memset(&param, 0, sizeof(param));
+                    param.ue_location = true;
+                    param.ue_timezone = true;
 
-                        amf_sbi_send_release_session(
-                                ran_ue, sess,
-                                AMF_RELEASE_SM_CONTEXT_NO_STATE, &param);
-                    } else {
-                        ogs_error("[%s] No Session Context PSI[%d]",
-                                amf_ue->supi, psi);
-                        UeRegStatusUpdateRspData.reg_status_transfer_complete = 0;
-                    }
+                    amf_sbi_send_release_session(
+                            ran_ue, sess,
+                            AMF_RELEASE_SM_CONTEXT_NO_STATE, &param);
+                } else {
+                    ogs_error("[%s] No Session Context PSI[%d]",
+                            amf_ue->supi, psi);
+                    UeRegStatusUpdateRspData.reg_status_transfer_complete = 0;
                 }
             }
         }
@@ -1957,7 +2053,8 @@ cleanup:
     ogs_assert(true == ogs_sbi_server_send_error(stream, status, NULL, strerror, NULL, NULL));
     ogs_free(strerror);
 
-    amf_ue->amf_ue_context_transfer_state = UE_CONTEXT_INITIAL_STATE;
+    if (amf_ue)
+        amf_ue->amf_ue_context_transfer_state = UE_CONTEXT_INITIAL_STATE;
 
     return OGS_ERROR;
 }

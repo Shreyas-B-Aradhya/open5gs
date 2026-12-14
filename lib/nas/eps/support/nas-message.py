@@ -1,6 +1,6 @@
 # The MIT License
 
-# Copyright (C) 2019-2023 by Sukchan Lee <acetcom@gmail.com>
+# Copyright (C) 2019-2026 by Sukchan Lee <acetcom@gmail.com>
 
 # This file is part of Open5GS.
 
@@ -64,7 +64,7 @@ def output_header_to_file(f):
     f.write("""/*
  * The MIT License
  *
- * Copyright (C) 2019-2023 by Sukchan Lee <acetcom@gmail.com>
+ * Copyright (C) 2019-2026 by Sukchan Lee <acetcom@gmail.com>
  *
  * This file is part of Open5GS.
  *
@@ -105,20 +105,28 @@ def usage():
     print("-c [dir]  Cache files to given directory")
     print("-h        Print this help and return")
 
+def c_identifier(v):
+    return re.sub(r'_+', '_', re.sub(r'[^0-9a-zA-Z_]', '_', v)).strip('_')
+
 def v_upper(v):
-    return re.sub('_TO_UE', '', re.sub('_FROM_UE', '', re.sub('3GPP', '', re.sub('\'', '_', re.sub('/', '_', re.sub('-', '_', re.sub(' ', '_', v)))).upper())))
+    return re.sub(
+            r'_TO_UE$', '',
+            re.sub(r'_FROM_UE$', '',
+                re.sub('3GPP', '', c_identifier(v).upper())))
 
 def v_lower(v):
-    return re.sub('3gpp', '', re.sub('\'', '_', re.sub('/', '_', re.sub('-', '_', re.sub(' ', '_', v)))).lower())
+    return re.sub(
+            r'_+', '_',
+            re.sub('3gpp', '', c_identifier(v).lower())).strip('_')
 
 def get_cells(cells):
     iei = cells[0].text
     value = cells[1].text.encode('ascii', 'ignore').decode('utf-8')
-    value = re.sub("\s*$", "", re.sub("\s*\n*\s*\([^\)]*\)*", "", re.sub("\"|'s", "", value)))
-    type = re.sub("^NAS ", "", re.sub("'s", "", re.sub('\s*\n\s*[a-zA-Z0-9.]*', '', cells[2].text)))
+    value = re.sub(r"\s*$", "", re.sub(r"\s*\n*\s*\([^\)]*\)*", "", re.sub(r"\"|'s", "", value)))
+    type = re.sub("^NAS ", "", re.sub("'s", "", re.sub(r'\s*\n\s*[a-zA-Z0-9.]*', '', cells[2].text)))
     if type == "message container":
         type = "EPS message container"
-    reference = re.sub('[a-zA-Z0-9\'\-\s]*\n\s*', '', cells[2].text)
+    reference = re.sub(r'[a-zA-Z0-9\'\-\s]*\n\s*', '', cells[2].text)
     presence = cells[3].text
     format = cells[4].text
     length = cells[5].text
@@ -190,7 +198,7 @@ msg_list["DOWNLINK NAS TRANSPORT"] = { "type" : "98" }
 msg_list["UPLINK NAS TRANSPORT"] = { "type" : "99" }
 msg_list["CS SERVICE NOTIFICATION"] = { "type" : "100" }
 msg_list["DOWNLINK GENERIC NAS TRANSPORT"] = { "type" : "104" }
-msg_list["UPLINK GENERIC NAS TRANSPORT"] = { "type" : "101" }
+msg_list["UPLINK GENERIC NAS TRANSPORT"] = { "type" : "105" }
 
 msg_list["ACTIVATE DEFAULT EPS BEARER CONTEXT REQUEST"] = { "type" : "193" }
 msg_list["ACTIVATE DEFAULT EPS BEARER CONTEXT ACCEPT"] = { "type" : "194" }
@@ -249,28 +257,28 @@ msg_list["UPLINK NAS TRANSPORT"]["table"] = 31
 msg_list["DOWNLINK GENERIC NAS TRANSPORT"]["table"] = 32
 msg_list["UPLINK GENERIC NAS TRANSPORT"]["table"] = 33
 
-msg_list["ACTIVATE DEDICATED EPS BEARER CONTEXT ACCEPT"]["table"] = 36
-msg_list["ACTIVATE DEDICATED EPS BEARER CONTEXT REJECT"]["table"] = 37
-msg_list["ACTIVATE DEDICATED EPS BEARER CONTEXT REQUEST"]["table"] = 38
-msg_list["ACTIVATE DEFAULT EPS BEARER CONTEXT ACCEPT"]["table"] = 39
-msg_list["ACTIVATE DEFAULT EPS BEARER CONTEXT REJECT"]["table"] = 40
-msg_list["ACTIVATE DEFAULT EPS BEARER CONTEXT REQUEST"]["table"] = 41
-msg_list["BEARER RESOURCE ALLOCATION REJECT"]["table"] = 42
-msg_list["BEARER RESOURCE ALLOCATION REQUEST"]["table"] = 43
-msg_list["BEARER RESOURCE MODIFICATION REJECT"]["table"] = 44
-msg_list["BEARER RESOURCE MODIFICATION REQUEST"]["table"] = 45
-msg_list["DEACTIVATE EPS BEARER CONTEXT ACCEPT"]["table"] = 46
-msg_list["DEACTIVATE EPS BEARER CONTEXT REQUEST"]["table"] = 47
-msg_list["ESM INFORMATION REQUEST"]["table"] = 49
-msg_list["ESM INFORMATION RESPONSE"]["table"] = 50
-msg_list["ESM STATUS"]["table"] = 51
-msg_list["MODIFY EPS BEARER CONTEXT ACCEPT"]["table"] = 52
-msg_list["MODIFY EPS BEARER CONTEXT REJECT"]["table"] = 53
-msg_list["MODIFY EPS BEARER CONTEXT REQUEST"]["table"] = 54
-msg_list["PDN CONNECTIVITY REJECT"]["table"] = 56
-msg_list["PDN CONNECTIVITY REQUEST"]["table"] = 57
-msg_list["PDN DISCONNECT REJECT"]["table"] = 58
-msg_list["PDN DISCONNECT REQUEST"]["table"] = 59
+msg_list["ACTIVATE DEDICATED EPS BEARER CONTEXT ACCEPT"]["table"] = 37
+msg_list["ACTIVATE DEDICATED EPS BEARER CONTEXT REJECT"]["table"] = 38
+msg_list["ACTIVATE DEDICATED EPS BEARER CONTEXT REQUEST"]["table"] = 39
+msg_list["ACTIVATE DEFAULT EPS BEARER CONTEXT ACCEPT"]["table"] = 40
+msg_list["ACTIVATE DEFAULT EPS BEARER CONTEXT REJECT"]["table"] = 41
+msg_list["ACTIVATE DEFAULT EPS BEARER CONTEXT REQUEST"]["table"] = 42
+msg_list["BEARER RESOURCE ALLOCATION REJECT"]["table"] = 43
+msg_list["BEARER RESOURCE ALLOCATION REQUEST"]["table"] = 44
+msg_list["BEARER RESOURCE MODIFICATION REJECT"]["table"] = 45
+msg_list["BEARER RESOURCE MODIFICATION REQUEST"]["table"] = 46
+msg_list["DEACTIVATE EPS BEARER CONTEXT ACCEPT"]["table"] = 47
+msg_list["DEACTIVATE EPS BEARER CONTEXT REQUEST"]["table"] = 48
+msg_list["ESM INFORMATION REQUEST"]["table"] = 50
+msg_list["ESM INFORMATION RESPONSE"]["table"] = 51
+msg_list["ESM STATUS"]["table"] = 52
+msg_list["MODIFY EPS BEARER CONTEXT ACCEPT"]["table"] = 53
+msg_list["MODIFY EPS BEARER CONTEXT REJECT"]["table"] = 54
+msg_list["MODIFY EPS BEARER CONTEXT REQUEST"]["table"] = 55
+msg_list["PDN CONNECTIVITY REJECT"]["table"] = 57
+msg_list["PDN CONNECTIVITY REQUEST"]["table"] = 58
+msg_list["PDN DISCONNECT REJECT"]["table"] = 59
+msg_list["PDN DISCONNECT REQUEST"]["table"] = 60
 
 for key in msg_list.keys():
     if "table" not in msg_list[key].keys():
@@ -283,7 +291,7 @@ for key in msg_list.keys():
         print("Read from " + cachefile)
     else:
         document = Document(filename)
-        f = open(cachefile, 'w') 
+        f = open(cachefile, 'w')
 
         ies = []
         write_file(f, "ies = []\n")
@@ -460,20 +468,20 @@ for (k, v) in sorted_type_list:
     elif type_list[k]["format"] == "LV-E" or type_list[k]["format"] == "TLV-E":
         f.write("int ogs_nas_eps_decode_%s(ogs_nas_%s_t *%s, ogs_pkbuf_t *pkbuf)\n" % (v_lower(k), v_lower(k), v_lower(k)))
         f.write("{\n")
-        f.write("    int size = 0;\n")
-        f.write("    ogs_nas_%s_t *source = NULL;\n\n" % v_lower(k))
-        f.write("    if (pkbuf->len < 2) {\n")
+        f.write("    size_t size = 0;\n")
+        f.write("    uint16_t len_be;\n\n")
+        f.write("    if (pkbuf->len < sizeof(uint16_t)) {\n")
         f.write("       ogs_error(\"Not enough pkbuf [len:%d]\", pkbuf->len);\n")
         f.write("       return -1;\n")
         f.write("    }\n\n")
-        f.write("    source = (ogs_nas_%s_t *)pkbuf->data;\n\n" % v_lower(k))
-        f.write("    %s->length = be16toh(source->length);\n" % v_lower(k))
-        f.write("    size = %s->length + sizeof(%s->length);\n\n" % (v_lower(k), v_lower(k)))
+        f.write("    memcpy(&len_be, pkbuf->data, sizeof(uint16_t));\n")
+        f.write("    %s->length = be16toh(len_be);\n" % v_lower(k))
+        f.write("    %s->buffer = pkbuf->data + sizeof(uint16_t);\n\n" % (v_lower(k)))
+        f.write("    size = sizeof(uint16_t) + %s->length;\n" % (v_lower(k)))
         f.write("    if (ogs_pkbuf_pull(pkbuf, size) == NULL) {\n")
-        f.write("       ogs_error(\"ogs_pkbuf_pull() failed [size:%d]\", (int)size);\n")
+        f.write("       ogs_error(\"ogs_pkbuf_pull() failed [size:%zu]\", size);\n")
         f.write("       return -1;\n")
         f.write("    }\n\n")
-        f.write("    %s->buffer = pkbuf->data - size + sizeof(%s->length);\n\n" % (v_lower(k), v_lower(k)))
         f.write("    ogs_trace(\"  %s - \");\n" % v_upper(k))
         f.write("    ogs_log_hexdump(OGS_LOG_TRACE, (void*)%s->buffer, %s->length);\n\n" % (v_lower(k), v_lower(k)));
         f.write("    return size;\n")
@@ -499,19 +507,20 @@ for (k, v) in sorted_type_list:
         f.write("int ogs_nas_eps_decode_%s(ogs_nas_%s_t *%s, ogs_pkbuf_t *pkbuf)\n" % (v_lower(k), v_lower(k), v_lower(k)))
         f.write("{\n")
         f.write("    int size = 0;\n")
-        f.write("    ogs_nas_%s_t *source = NULL;\n\n" % v_lower(k))
-        f.write("    if (pkbuf->len < 1) {\n")
+        f.write("    if (pkbuf->len < sizeof(uint8_t)) {\n")
         f.write("       ogs_error(\"Not enough pkbuf [len:%d]\", pkbuf->len);\n")
         f.write("       return -1;\n")
         f.write("    }\n\n")
-        f.write("    source = (ogs_nas_%s_t *)pkbuf->data;\n\n" % v_lower(k))
-        f.write("    %s->length = source->length;\n" % v_lower(k))
-        f.write("    size = %s->length + sizeof(%s->length);\n\n" % (v_lower(k), v_lower(k)))
+        f.write("    %s->length = *pkbuf->data;\n" % v_lower(k))
+        f.write("    size = sizeof(uint8_t) + %s->length;\n\n" % v_lower(k))
         f.write("    if (ogs_pkbuf_pull(pkbuf, size) == NULL) {\n")
         f.write("       ogs_error(\"ogs_pkbuf_pull() failed [size:%d]\", (int)size);\n")
         f.write("       return -1;\n")
         f.write("    }\n\n")
-        f.write("    if (sizeof(*%s) < size) return -1;\n" % v_lower(k))
+        f.write("    if (sizeof(*%s) < size) {\n" % v_lower(k))
+        f.write("        ogs_error(\"IE size too big [size:%d]\", (int)size);\n")
+        f.write("        return -1;\n")
+        f.write("    }\n\n")
         f.write("    memcpy(%s, pkbuf->data - size, size);\n\n" % v_lower(k))
         if "decode" in type_list[k]:
             f.write("%s" % type_list[k]["decode"])
@@ -523,6 +532,10 @@ for (k, v) in sorted_type_list:
         f.write("{\n")
         f.write("    int size = %s->length + sizeof(%s->length);\n" % (v_lower(k), v_lower(k)))
         f.write("    ogs_nas_%s_t target;\n\n" % v_lower(k))
+        f.write("    if (sizeof(ogs_nas_%s_t) < size) {\n" % v_lower(k))
+        f.write("       ogs_error(\"%s too long [size:%%d]\", (int)size);\n" % v_upper(k))
+        f.write("       return -1;\n")
+        f.write("    }\n\n")
         f.write("    memcpy(&target, %s, sizeof(ogs_nas_%s_t));\n" % (v_lower(k), v_lower(k)))
         if "encode" in type_list[k]:
             f.write("%s" % type_list[k]["encode"])
@@ -740,6 +753,14 @@ for (k, v) in sorted_msg_list:
     if [ies for ies in msg_list[k]["ies"] if ies["presence"] != "M"]:
         f.write("""        default:
             ogs_warn("Unknown type(0x%x) or not implemented\\n", type);
+            size = ogs_nas_skip_unknown_ie(type, pkbuf,
+                    OGS_NAS_EPS_TLV_E_IEI_MIN);
+            if (size < 0) {
+               ogs_error("ogs_nas_skip_unknown_ie() failed");
+               return size;
+            }
+
+            decoded += size;
             break;
         }
     }
@@ -773,7 +794,10 @@ f.write("""int ogs_nas_emm_decode(ogs_nas_eps_message_t *message, ogs_pkbuf_t *p
         ogs_assert(ogs_pkbuf_push(pkbuf, 1));
         decoded -= 1;
         size = ogs_nas_eps_decode_service_request(message, pkbuf);
-        ogs_assert(size >= 0);
+        if (size < 0) {
+            ogs_error("ogs_nas_eps_decode_service_request() failed");
+            return OGS_ERROR;
+        }
         decoded += size;
 
         goto out;
@@ -789,14 +813,14 @@ for (k, v) in sorted_msg_list:
         if len(msg_list[k]["ies"]) != 0:
             f.write("        size = ogs_nas_eps_decode_%s(message, pkbuf);\n" % v_lower(k))
             f.write("        if (size < 0) {\n")
-            f.write("           ogs_error(\"ogs_nas_5gs_decode_%s() failed\");\n" % v_lower(k))
-            f.write("           return size;\n")
+            f.write("           ogs_error(\"ogs_nas_eps_decode_%s() failed\");\n" % v_lower(k))
+            f.write("           return OGS_ERROR;\n")
             f.write("        }\n\n")
             f.write("        decoded += size;\n")
         f.write("        break;\n")
 
 f.write("""    default:
-        ogs_error("Unknown message type (0x%x) or not implemented", 
+        ogs_error("Unknown message type (0x%x) or not implemented",
                 message->emm.h.message_type);
         break;
     }
@@ -836,14 +860,14 @@ for (k, v) in sorted_msg_list:
         if len(msg_list[k]["ies"]) != 0:
             f.write("        size = ogs_nas_eps_decode_%s(message, pkbuf);\n" % v_lower(k))
             f.write("        if (size < 0) {\n")
-            f.write("           ogs_error(\"ogs_nas_5gs_decode_%s() failed\");\n" % v_lower(k))
-            f.write("           return size;\n")
+            f.write("           ogs_error(\"ogs_nas_eps_decode_%s() failed\");\n" % v_lower(k))
+            f.write("           return OGS_ERROR;\n")
             f.write("        }\n\n")
             f.write("        decoded += size;\n")
         f.write("        break;\n")
 
 f.write("""    default:
-        ogs_error("Unknown message type (0x%x) or not implemented", 
+        ogs_error("Unknown message type (0x%x) or not implemented",
                message->esm.h.message_type);
         break;
     }
@@ -961,7 +985,7 @@ for (k, v) in sorted_msg_list:
         f.write("        break;\n")
 
 f.write("""    default:
-        ogs_error("Unknown message type (0x%x) or not implemented", 
+        ogs_error("Unknown message type (0x%x) or not implemented",
                message->emm.h.message_type);
         ogs_pkbuf_free(pkbuf);
         return NULL;
@@ -1015,7 +1039,7 @@ for (k, v) in sorted_msg_list:
         f.write("        break;\n")
 
 f.write("""   default:
-        ogs_error("Unknown message type (0x%x) or not implemented", 
+        ogs_error("Unknown message type (0x%x) or not implemented",
                 message->esm.h.message_type);
         ogs_pkbuf_free(pkbuf);
         return NULL;
@@ -1034,10 +1058,10 @@ ogs_pkbuf_t *ogs_nas_eps_plain_encode(ogs_nas_eps_message_t *message)
     ogs_assert(message->emm.h.protocol_discriminator ==
             message->esm.h.protocol_discriminator);
 
-    if (message->emm.h.protocol_discriminator == 
+    if (message->emm.h.protocol_discriminator ==
             OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM)
         return ogs_nas_emm_encode(message);
-    else if (message->emm.h.protocol_discriminator == 
+    else if (message->emm.h.protocol_discriminator ==
             OGS_NAS_PROTOCOL_DISCRIMINATOR_ESM)
         return ogs_nas_esm_encode(message);
 

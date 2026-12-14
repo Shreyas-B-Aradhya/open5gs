@@ -51,8 +51,6 @@ ogs_pkbuf_t *emm_build_cs_service_notification(mme_ue_t *mme_ue);
 ogs_pkbuf_t *emm_build_downlink_nas_transport(
         mme_ue_t *mme_ue, uint8_t *buffer, uint8_t length);
 
-ogs_pkbuf_t *emm_build_guti_reallocation_command(mme_ue_t *mme_ue);
-
 #ifdef __cplusplus
 }
 #endif

@@ -75,26 +75,11 @@ bool bsf_nbsf_management_handle_pcf_binding(
             RecvPcfBinding = recvmsg->PcfBinding;
             ogs_assert(RecvPcfBinding);
 
-            if (!RecvPcfBinding->snssai) {
-                strerror = ogs_msprintf("No S-NSSAI");
-                status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
-                goto cleanup;
-            }
-
-            if (!RecvPcfBinding->dnn) {
-                strerror = ogs_msprintf("No DNN");
-                status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
-                goto cleanup;
-            }
-
-            if (!RecvPcfBinding->pcf_fqdn &&
-                !RecvPcfBinding->pcf_ip_end_points) {
-                strerror = ogs_msprintf("No PCF address information [%p:%p]",
-                            RecvPcfBinding->pcf_fqdn,
-                            RecvPcfBinding->pcf_ip_end_points);
-                status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
-                goto cleanup;
-            }
+            /* Already validated in bsf_state_operational() */
+            ogs_assert(RecvPcfBinding->snssai);
+            ogs_assert(RecvPcfBinding->dnn);
+            ogs_assert(RecvPcfBinding->pcf_fqdn ||
+                    RecvPcfBinding->pcf_ip_end_points);
 
             if (RecvPcfBinding->pcf_fqdn) {
                 if (sess->pcf_fqdn)
@@ -132,6 +117,8 @@ bool bsf_nbsf_management_handle_pcf_binding(
             sess->s_nssai.sd =
                 ogs_s_nssai_sd_from_string(RecvPcfBinding->snssai->sd);
 
+            if (sess->dnn)
+                ogs_free(sess->dnn);
             sess->dnn = ogs_strdup(RecvPcfBinding->dnn);
             ogs_assert(sess->dnn);
 
@@ -144,6 +131,7 @@ bool bsf_nbsf_management_handle_pcf_binding(
                     if (sess->pcf_ip[i].addr6)
                         ogs_free(sess->pcf_ip[i].addr6);
                 }
+                memset(sess->pcf_ip, 0, sizeof(sess->pcf_ip));
                 sess->num_of_pcf_ip = 0;
 
                 OpenAPI_list_for_each(PcfIpEndPointList, node) {
@@ -187,7 +175,8 @@ bool bsf_nbsf_management_handle_pcf_binding(
 
             memset(&header, 0, sizeof(header));
             header.service.name =
-                (char *)OGS_SBI_SERVICE_NAME_NBSF_MANAGEMENT;
+                OpenAPI_service_name_ToString(
+                        OpenAPI_service_name_nbsf_management);
             header.api.version = (char *)OGS_SBI_API_V1;
             header.resource.component[0] =
                 (char *)OGS_SBI_RESOURCE_NAME_PCF_BINDINGS;
@@ -222,7 +211,9 @@ bool bsf_nbsf_management_handle_pcf_binding(
             break;
 
         CASE(OGS_SBI_HTTP_METHOD_GET)
-            if (sess->num_of_pcf_ip) {
+            bool has_pcf_fqdn = sess->pcf_fqdn && sess->pcf_fqdn[0];
+
+            if (has_pcf_fqdn || sess->num_of_pcf_ip) {
                 memset(&Snssai, 0, sizeof(Snssai));
                 Snssai.sst = sess->s_nssai.sst;
                 Snssai.sd = ogs_s_nssai_sd_to_string(sess->s_nssai.sd);
@@ -235,7 +226,7 @@ bool bsf_nbsf_management_handle_pcf_binding(
                 PcfIpEndPointList = OpenAPI_list_create();
                 ogs_assert(PcfIpEndPointList);
 
-                if (sess->pcf_fqdn && strlen(sess->pcf_fqdn))
+                if (has_pcf_fqdn)
                     SendPcfBinding.pcf_fqdn = ogs_strdup(sess->pcf_fqdn);
 
                 for (i = 0; i < sess->num_of_pcf_ip; i++) {
@@ -276,6 +267,8 @@ bool bsf_nbsf_management_handle_pcf_binding(
                 }
                 OpenAPI_list_free(SendPcfBinding.pcf_ip_end_points);
 
+                if (Snssai.sd)
+                    ogs_free(Snssai.sd);
                 if (SendPcfBinding.pcf_fqdn)
                     ogs_free(SendPcfBinding.pcf_fqdn);
             } else {

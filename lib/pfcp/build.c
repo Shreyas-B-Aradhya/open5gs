@@ -174,12 +174,7 @@ ogs_pkbuf_t *ogs_pfcp_up_build_association_setup_request(uint8_t type)
     ogs_pkbuf_t *pkbuf = NULL;
 
     ogs_pfcp_node_id_t node_id;
-    int node_id_len = 0;
-
-    ogs_gtpu_resource_t *resource = NULL;
-    char infobuf[OGS_MAX_NUM_OF_GTPU_RESOURCE]
-                [OGS_MAX_USER_PLANE_IP_RESOURCE_INFO_LEN];
-    int i = 0, rv;
+    int node_id_len = 0, rv;
 
     ogs_debug("Association Setup Request");
 
@@ -209,22 +204,6 @@ ogs_pkbuf_t *ogs_pfcp_up_build_association_setup_request(uint8_t type)
     req->up_function_features.data = &ogs_pfcp_self()->up_function_features;
     req->up_function_features.len = ogs_pfcp_self()->up_function_features_len;
 
-    if (ogs_pfcp_self()->up_function_features.ftup == 0) {
-        i = 0;
-        ogs_list_for_each(&ogs_gtp_self()->gtpu_resource_list, resource) {
-            ogs_assert(i < OGS_MAX_NUM_OF_GTPU_RESOURCE);
-            ogs_pfcp_tlv_user_plane_ip_resource_information_t *message =
-                &req->user_plane_ip_resource_information[i];
-            ogs_assert(message);
-
-            message->presence = 1;
-            ogs_pfcp_build_user_plane_ip_resource_info(
-                message, &resource->info, infobuf[i],
-                OGS_MAX_USER_PLANE_IP_RESOURCE_INFO_LEN);
-            i++;
-        }
-    }
-
     pfcp_message->h.type = type;
     pkbuf = ogs_pfcp_build_msg(pfcp_message);
     ogs_expect(pkbuf);
@@ -242,12 +221,7 @@ ogs_pkbuf_t *ogs_pfcp_up_build_association_setup_response(uint8_t type,
     ogs_pkbuf_t *pkbuf = NULL;
 
     ogs_pfcp_node_id_t node_id;
-    int node_id_len = 0;
-
-    ogs_gtpu_resource_t *resource = NULL;
-    char infobuf[OGS_MAX_NUM_OF_GTPU_RESOURCE]
-                [OGS_MAX_USER_PLANE_IP_RESOURCE_INFO_LEN];
-    int i = 0, rv;
+    int node_id_len = 0, rv;
 
     ogs_debug("Association Setup Response");
 
@@ -280,22 +254,6 @@ ogs_pkbuf_t *ogs_pfcp_up_build_association_setup_response(uint8_t type,
     rsp->up_function_features.data = &ogs_pfcp_self()->up_function_features;
     rsp->up_function_features.len = ogs_pfcp_self()->up_function_features_len;
 
-    if (ogs_pfcp_self()->up_function_features.ftup == 0) {
-        i = 0;
-        ogs_list_for_each(&ogs_gtp_self()->gtpu_resource_list, resource) {
-            ogs_assert(i < OGS_MAX_NUM_OF_GTPU_RESOURCE);
-            ogs_pfcp_tlv_user_plane_ip_resource_information_t *message =
-                &rsp->user_plane_ip_resource_information[i];
-            ogs_assert(message);
-
-            message->presence = 1;
-            ogs_pfcp_build_user_plane_ip_resource_info(
-                message, &resource->info, infobuf[i],
-                OGS_MAX_USER_PLANE_IP_RESOURCE_INFO_LEN);
-            i++;
-        }
-    }
-
     pfcp_message->h.type = type;
     pkbuf = ogs_pfcp_build_msg(pfcp_message);
     ogs_expect(pkbuf);
@@ -326,6 +284,10 @@ void ogs_pfcp_pdrbuf_clear(void)
         }
     }
 }
+
+/* The PDI SDF Filter list must hold every flow of a PDR. */
+OGS_STATIC_ASSERT(OGS_ARRAY_SIZE(((ogs_pfcp_tlv_pdi_t *)0)->sdf_filter) >=
+        OGS_MAX_NUM_OF_FLOW_IN_PDR);
 
 void ogs_pfcp_build_create_pdr(
     ogs_pfcp_tlv_create_pdr_t *message, int i, ogs_pfcp_pdr_t *pdr)
@@ -361,10 +323,15 @@ void ogs_pfcp_build_create_pdr(
     }
 
     if (pdr->dnn) {
-        message->pdi.network_instance.presence = 1;
-        message->pdi.network_instance.len = ogs_fqdn_build(
-            pdrbuf[i].dnn, pdr->dnn, strlen(pdr->dnn));
-        message->pdi.network_instance.data = pdrbuf[i].dnn;
+        int dnn_len = ogs_fqdn_build(pdrbuf[i].dnn, sizeof(pdrbuf[i].dnn),
+                pdr->dnn, strlen(pdr->dnn));
+        if (dnn_len < 0) {
+            ogs_error("DNN too long [%s]", pdr->dnn);
+        } else {
+            message->pdi.network_instance.presence = 1;
+            message->pdi.network_instance.len = dnn_len;
+            message->pdi.network_instance.data = pdrbuf[i].dnn;
+        }
     }
 
     memset(pfcp_sdf_filter, 0, sizeof(pfcp_sdf_filter));
@@ -404,6 +371,8 @@ void ogs_pfcp_build_create_pdr(
         message->pdi.framed_route[j].presence = 1;
         message->pdi.framed_route[j].data = pdr->ipv4_framed_routes[j];
         message->pdi.framed_route[j].len = strlen(pdr->ipv4_framed_routes[j]);
+        ogs_info("PFCP encode Framed-Route in PDR[%u]: %s",
+                pdr->id, pdr->ipv4_framed_routes[j]);
     }
 
     for (j = 0; j < OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI; j++) {
@@ -412,15 +381,20 @@ void ogs_pfcp_build_create_pdr(
         message->pdi.framed_ipv6_route[j].presence = 1;
         message->pdi.framed_ipv6_route[j].data = pdr->ipv6_framed_routes[j];
         message->pdi.framed_ipv6_route[j].len = strlen(pdr->ipv6_framed_routes[j]);
+        ogs_info("PFCP encode Framed-IPv6-Route in PDR[%u]: %s",
+                pdr->id, pdr->ipv6_framed_routes[j]);
     }
 
     if (pdr->f_teid_len) {
-        memcpy(&pdrbuf[i].f_teid, &pdr->f_teid, pdr->f_teid_len);
+        int f_teid_len =
+            ogs_min(pdr->f_teid_len, sizeof(pdrbuf[i].f_teid));
+
+        memcpy(&pdrbuf[i].f_teid, &pdr->f_teid, f_teid_len);
         pdrbuf[i].f_teid.teid = htobe32(pdr->f_teid.teid);
 
         message->pdi.local_f_teid.presence = 1;
         message->pdi.local_f_teid.data = &pdrbuf[i].f_teid;
-        message->pdi.local_f_teid.len = pdr->f_teid_len;
+        message->pdi.local_f_teid.len = f_teid_len;
     }
 
     if (pdr->qfi) {
@@ -461,12 +435,15 @@ bool ogs_pfcp_build_created_pdr(
     ogs_assert(pdr);
 
     if (pdr->f_teid_len) {
-        memcpy(&pdrbuf[i].f_teid, &pdr->f_teid, pdr->f_teid_len);
+        int f_teid_len =
+            ogs_min(pdr->f_teid_len, sizeof(pdrbuf[i].f_teid));
+
+        memcpy(&pdrbuf[i].f_teid, &pdr->f_teid, f_teid_len);
         pdrbuf[i].f_teid.teid = htobe32(pdr->f_teid.teid);
 
         message->local_f_teid.presence = 1;
         message->local_f_teid.data = &pdrbuf[i].f_teid;
-        message->local_f_teid.len = pdr->f_teid_len;
+        message->local_f_teid.len = f_teid_len;
 
         pdr_presence = true;
     }
@@ -584,11 +561,16 @@ void ogs_pfcp_build_create_far(
         }
 
         if (far->dnn) {
-            message->forwarding_parameters.network_instance.presence = 1;
-            message->forwarding_parameters.network_instance.len =
-                ogs_fqdn_build(farbuf[i].dnn, far->dnn, strlen(far->dnn));
-            message->forwarding_parameters.network_instance.data =
-                farbuf[i].dnn;
+            int dnn_len = ogs_fqdn_build(farbuf[i].dnn, sizeof(farbuf[i].dnn),
+                    far->dnn, strlen(far->dnn));
+            if (dnn_len < 0) {
+                ogs_error("DNN too long [%s]", far->dnn);
+            } else {
+                message->forwarding_parameters.network_instance.presence = 1;
+                message->forwarding_parameters.network_instance.len = dnn_len;
+                message->forwarding_parameters.network_instance.data =
+                    farbuf[i].dnn;
+            }
         }
 
         if (far->outer_header_creation_len) {
@@ -662,11 +644,18 @@ void ogs_pfcp_build_update_far_activate(
     }
 
     if (far->dnn) {
-        message->update_forwarding_parameters.network_instance.presence = 1;
-        message->update_forwarding_parameters.network_instance.len =
-            ogs_fqdn_build(farbuf[i].dnn, far->dnn, strlen(far->dnn));
-        message->update_forwarding_parameters.network_instance.data =
-            farbuf[i].dnn;
+        int dnn_len = ogs_fqdn_build(farbuf[i].dnn, sizeof(farbuf[i].dnn),
+                far->dnn, strlen(far->dnn));
+        if (dnn_len < 0) {
+            ogs_error("DNN too long [%s]", far->dnn);
+        } else {
+            message->update_forwarding_parameters.network_instance.
+                presence = 1;
+            message->update_forwarding_parameters.network_instance.len =
+                dnn_len;
+            message->update_forwarding_parameters.network_instance.data =
+                farbuf[i].dnn;
+        }
     }
 
     if (far->outer_header_creation_len || far->smreq_flags.value) {

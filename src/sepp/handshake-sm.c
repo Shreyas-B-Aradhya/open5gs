@@ -20,6 +20,45 @@
 #include "sbi-path.h"
 #include "n32c-handler.h"
 
+/*
+ * After NRF registration we enable outbound handshakes for configured
+ * peers. An inbound request may have initialized the peer FSM before
+ * registration completed.
+ */
+static void enable_outbound_handshake(sepp_node_t *sepp_node)
+{
+    if (sepp_node->outbound_handshake_enabled)
+        return;
+
+    sepp_node->t_establish_interval = ogs_timer_add(ogs_app()->timer_mgr,
+            sepp_timer_peer_establish, sepp_node);
+    ogs_assert(sepp_node->t_establish_interval);
+    sepp_node->outbound_handshake_enabled = true;
+}
+
+/*
+ * Enable establishment towards the peer if the FSM was initialized
+ * server-side only, i.e. without the establish timer.
+ *
+ * In will_establish, terminated and exception, the state entry that
+ * starts the timer has already run, so start it here. On expiry,
+ * will_establish sends the request, and terminated/exception move to
+ * will_establish. In established, the timer is started later when
+ * entering terminated or exception.
+ */
+void sepp_handshake_fsm_try_to_establish(sepp_node_t *sepp_node)
+{
+    enable_outbound_handshake(sepp_node);
+
+    if (!OGS_FSM_CHECK(&sepp_node->sm, &sepp_handshake_state_will_establish) &&
+        !OGS_FSM_CHECK(&sepp_node->sm, &sepp_handshake_state_terminated) &&
+        !OGS_FSM_CHECK(&sepp_node->sm, &sepp_handshake_state_exception))
+        return;
+    if (!sepp_node->t_establish_interval->running)
+        ogs_timer_start(sepp_node->t_establish_interval, 1);
+    //TODO: ^ set duration to 0 after https://github.com/open5gs/open5gs/pull/4964 is merged.
+}
+
 void sepp_handshake_fsm_init(sepp_node_t *sepp_node, bool try_to_establish)
 {
     sepp_event_t e;
@@ -29,11 +68,8 @@ void sepp_handshake_fsm_init(sepp_node_t *sepp_node, bool try_to_establish)
     memset(&e, 0, sizeof(e));
     e.sepp_node = sepp_node;
 
-    if (try_to_establish == true) {
-        sepp_node->t_establish_interval = ogs_timer_add(ogs_app()->timer_mgr,
-                sepp_timer_peer_establish, sepp_node);
-        ogs_assert(sepp_node->t_establish_interval);
-    }
+    if (try_to_establish)
+        enable_outbound_handshake(sepp_node);
 
     ogs_fsm_init(&sepp_node->sm,
             sepp_handshake_state_initial, sepp_handshake_state_final, &e);
@@ -89,6 +125,7 @@ void sepp_handshake_state_will_establish(ogs_fsm_t *s, sepp_event_t *e)
     ogs_sbi_stream_t *stream = NULL;
     ogs_pool_id_t stream_id = OGS_INVALID_POOL_ID;
     ogs_sbi_message_t *message = NULL;
+    int service_name_id = OpenAPI_service_name_NULL;
 
     ogs_assert(s);
     ogs_assert(e);
@@ -100,7 +137,7 @@ void sepp_handshake_state_will_establish(ogs_fsm_t *s, sepp_event_t *e)
 
     switch (e->h.id) {
     case OGS_FSM_ENTRY_SIG:
-        if (sepp_node->t_establish_interval) {
+        if (sepp_node->outbound_handshake_enabled) {
             ogs_timer_start(sepp_node->t_establish_interval,
                 ogs_local_conf()->time.message.sbi.reconnect_interval);
 
@@ -130,8 +167,10 @@ void sepp_handshake_state_will_establish(ogs_fsm_t *s, sepp_event_t *e)
             break;
         }
 
-        SWITCH(message->h.service.name)
-        CASE(OGS_SBI_SERVICE_NAME_N32C_HANDSHAKE)
+        service_name_id = ogs_sbi_service_name_id_from_string(
+                message->h.service.name);
+        switch (service_name_id) {
+        case OGS_SBI_SERVICE_NAME_ID_N32C_HANDSHAKE:
             SWITCH(message->h.resource.component[0])
             CASE(OGS_SBI_RESOURCE_NAME_EXCHANGE_CAPABILITY)
                 SWITCH(message->h.method)
@@ -142,7 +181,12 @@ void sepp_handshake_state_will_establish(ogs_fsm_t *s, sepp_event_t *e)
                     if (!handled) {
                         ogs_error("[%s] Cannot handle SBI message",
                                 sepp_node->receiver);
-                        OGS_FSM_TRAN(s, &sepp_handshake_state_exception);
+                        /*
+                         * Outbound peers back off in exception. Otherwise
+                         * stay here to accept the peer's next request.
+                         */
+                        if (sepp_node->outbound_handshake_enabled)
+                            OGS_FSM_TRAN(s, &sepp_handshake_state_exception);
                         break;
                     }
 
@@ -186,18 +230,20 @@ void sepp_handshake_state_will_establish(ogs_fsm_t *s, sepp_event_t *e)
             END
             break;
 
-        DEFAULT
+        default:
             ogs_error("[%s] Invalid API name [%s]",
                     sepp_node->receiver, message->h.service.name);
-        END
+        }
         break;
 
     case OGS_EVENT_SBI_CLIENT:
         message = e->h.sbi.message;
         ogs_assert(message);
 
-        SWITCH(message->h.service.name)
-        CASE(OGS_SBI_SERVICE_NAME_N32C_HANDSHAKE)
+        service_name_id = ogs_sbi_service_name_id_from_string(
+                message->h.service.name);
+        switch (service_name_id) {
+        case OGS_SBI_SERVICE_NAME_ID_N32C_HANDSHAKE:
             SWITCH(message->h.resource.component[0])
             CASE(OGS_SBI_RESOURCE_NAME_EXCHANGE_CAPABILITY)
                 SWITCH(message->h.method)
@@ -251,11 +297,11 @@ void sepp_handshake_state_will_establish(ogs_fsm_t *s, sepp_event_t *e)
             END
             break;
 
-        DEFAULT
+        default:
             ogs_error("[%s] Invalid API name [%s]",
                     sepp_node->receiver, message->h.service.name);
             ogs_assert_if_reached();
-        END
+        }
         break;
 
     case OGS_EVENT_SBI_TIMER:
@@ -293,6 +339,7 @@ void sepp_handshake_state_established(ogs_fsm_t *s, sepp_event_t *e)
     ogs_sbi_stream_t *stream = NULL;
     ogs_pool_id_t stream_id = OGS_INVALID_POOL_ID;
     ogs_sbi_message_t *message = NULL;
+    int service_name_id = OpenAPI_service_name_NULL;
 
     ogs_assert(s);
     ogs_assert(e);
@@ -325,8 +372,10 @@ void sepp_handshake_state_established(ogs_fsm_t *s, sepp_event_t *e)
             break;
         }
 
-        SWITCH(message->h.service.name)
-        CASE(OGS_SBI_SERVICE_NAME_N32C_HANDSHAKE)
+        service_name_id = ogs_sbi_service_name_id_from_string(
+                message->h.service.name);
+        switch (service_name_id) {
+        case OGS_SBI_SERVICE_NAME_ID_N32C_HANDSHAKE:
             SWITCH(message->h.resource.component[0])
             CASE(OGS_SBI_RESOURCE_NAME_EXCHANGE_CAPABILITY)
                 SWITCH(message->h.method)
@@ -381,18 +430,20 @@ void sepp_handshake_state_established(ogs_fsm_t *s, sepp_event_t *e)
             END
             break;
 
-        DEFAULT
+        default:
             ogs_error("[%s] Invalid API name [%s]",
                     sepp_node->receiver, message->h.service.name);
-        END
+        }
         break;
 
     case OGS_EVENT_SBI_CLIENT:
         message = e->h.sbi.message;
         ogs_assert(message);
 
-        SWITCH(message->h.service.name)
-        CASE(OGS_SBI_SERVICE_NAME_N32C_HANDSHAKE)
+        service_name_id = ogs_sbi_service_name_id_from_string(
+                message->h.service.name);
+        switch (service_name_id) {
+        case OGS_SBI_SERVICE_NAME_ID_N32C_HANDSHAKE:
             SWITCH(message->h.resource.component[0])
             CASE(OGS_SBI_RESOURCE_NAME_EXCHANGE_CAPABILITY)
                 SWITCH(message->h.method)
@@ -419,11 +470,11 @@ void sepp_handshake_state_established(ogs_fsm_t *s, sepp_event_t *e)
             END
             break;
 
-        DEFAULT
+        default:
             ogs_error("[%s] Invalid API name [%s]",
                     sepp_node->receiver, message->h.service.name);
             ogs_assert_if_reached();
-        END
+        }
         break;
 
     default:
@@ -440,6 +491,7 @@ void sepp_handshake_state_terminated(ogs_fsm_t *s, sepp_event_t *e)
     ogs_sbi_stream_t *stream = NULL;
     ogs_pool_id_t stream_id = OGS_INVALID_POOL_ID;
     ogs_sbi_message_t *message = NULL;
+    int service_name_id = OpenAPI_service_name_NULL;
 
     ogs_assert(s);
     ogs_assert(e);
@@ -477,8 +529,10 @@ void sepp_handshake_state_terminated(ogs_fsm_t *s, sepp_event_t *e)
             break;
         }
 
-        SWITCH(message->h.service.name)
-        CASE(OGS_SBI_SERVICE_NAME_N32C_HANDSHAKE)
+        service_name_id = ogs_sbi_service_name_id_from_string(
+                message->h.service.name);
+        switch (service_name_id) {
+        case OGS_SBI_SERVICE_NAME_ID_N32C_HANDSHAKE:
             SWITCH(message->h.resource.component[0])
             CASE(OGS_SBI_RESOURCE_NAME_EXCHANGE_CAPABILITY)
                 SWITCH(message->h.method)
@@ -533,18 +587,20 @@ void sepp_handshake_state_terminated(ogs_fsm_t *s, sepp_event_t *e)
             END
             break;
 
-        DEFAULT
+        default:
             ogs_error("[%s] Invalid API name [%s]",
                     sepp_node->receiver, message->h.service.name);
-        END
+        }
         break;
 
     case OGS_EVENT_SBI_CLIENT:
         message = e->h.sbi.message;
         ogs_assert(message);
 
-        SWITCH(message->h.service.name)
-        CASE(OGS_SBI_SERVICE_NAME_N32C_HANDSHAKE)
+        service_name_id = ogs_sbi_service_name_id_from_string(
+                message->h.service.name);
+        switch (service_name_id) {
+        case OGS_SBI_SERVICE_NAME_ID_N32C_HANDSHAKE:
             SWITCH(message->h.resource.component[0])
             CASE(OGS_SBI_RESOURCE_NAME_EXCHANGE_CAPABILITY)
                 SWITCH(message->h.method)
@@ -570,11 +626,11 @@ void sepp_handshake_state_terminated(ogs_fsm_t *s, sepp_event_t *e)
             END
             break;
 
-        DEFAULT
+        default:
             ogs_error("[%s] Invalid API name [%s]",
                     sepp_node->receiver, message->h.service.name);
             ogs_assert_if_reached();
-        END
+        }
         break;
 
     case OGS_EVENT_SBI_TIMER:
@@ -603,6 +659,7 @@ void sepp_handshake_state_exception(ogs_fsm_t *s, sepp_event_t *e)
     sepp_node_t *sepp_node = NULL;
 
     ogs_sbi_message_t *message = NULL;
+    int service_name_id = OpenAPI_service_name_NULL;
 
     ogs_assert(s);
     ogs_assert(e);
@@ -647,8 +704,10 @@ void sepp_handshake_state_exception(ogs_fsm_t *s, sepp_event_t *e)
         message = e->h.sbi.message;
         ogs_assert(message);
 
-        SWITCH(message->h.service.name)
-        CASE(OGS_SBI_SERVICE_NAME_N32C_HANDSHAKE)
+        service_name_id = ogs_sbi_service_name_id_from_string(
+                message->h.service.name);
+        switch (service_name_id) {
+        case OGS_SBI_SERVICE_NAME_ID_N32C_HANDSHAKE:
 
             SWITCH(message->h.resource.component[0])
             CASE(OGS_SBI_RESOURCE_NAME_EXCHANGE_CAPABILITY)
@@ -659,9 +718,9 @@ void sepp_handshake_state_exception(ogs_fsm_t *s, sepp_event_t *e)
                         message->h.resource.component[0]);
             END
             break;
-        DEFAULT
+        default:
             ogs_error("Invalid API name [%s]", message->h.service.name);
-        END
+        }
         break;
 
     default:

@@ -237,10 +237,16 @@ void sgwc_s11_handle_create_session_request(
     if (req->sender_f_teid_for_control_plane.presence == 0) {
         ogs_error("No Sender F-TEID");
         cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
+    } else if (ogs_gtp2_f_teid_check(
+                &req->sender_f_teid_for_control_plane) != OGS_OK) {
+        cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
     }
     if (req->pgw_s5_s8_address_for_control_plane_or_pmip.presence == 0) {
         ogs_error("No PGW IP");
         cause_value = OGS_GTP2_CAUSE_CONDITIONAL_IE_MISSING;
+    } else if (ogs_gtp2_f_teid_check(
+                &req->pgw_s5_s8_address_for_control_plane_or_pmip) != OGS_OK) {
+        cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
     }
 
     if (cause_value != OGS_GTP2_CAUSE_REQUEST_ACCEPTED)
@@ -262,7 +268,7 @@ void sgwc_s11_handle_create_session_request(
     /* Set User Location Information */
     if (req->user_location_information.presence == 1) {
         decoded = ogs_gtp2_parse_uli(&uli, &req->user_location_information);
-        if (req->user_location_information.len == decoded) {
+        if (decoded > 0 && req->user_location_information.len == decoded) {
             sgwc_ue->uli_presence = true;
 
             ogs_nas_to_plmn_id(&sgwc_ue->e_tai.plmn_id, &uli.tai.nas_plmn_id);
@@ -341,6 +347,11 @@ void sgwc_s11_handle_create_session_request(
             ogs_assert(dl_tunnel);
 
             /* Data Plane(DL) : eNB-S1U */
+            if (ogs_gtp2_f_teid_check(&req->bearer_contexts_to_be_created[i].
+                        s1_u_enodeb_f_teid) != OGS_OK) {
+                cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+                goto cleanup;
+            }
             enb_s1u_teid = req->bearer_contexts_to_be_created[i].
                             s1_u_enodeb_f_teid.data;
             dl_tunnel->remote_teid = be32toh(enb_s1u_teid->teid);
@@ -378,22 +389,14 @@ void sgwc_s11_handle_create_session_request(
             ogs_assert(ul_tunnel);
 
             /* Data Plane(UL) : PGW-S5U */
+            if (ogs_gtp2_f_teid_check(&req->bearer_contexts_to_be_created[i].
+                        s5_s8_u_sgw_f_teid) != OGS_OK) {
+                cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+                goto cleanup;
+            }
             pgw_s5u_teid = req->bearer_contexts_to_be_created[i].
                             s5_s8_u_sgw_f_teid.data;
             ul_tunnel->remote_teid = be32toh(pgw_s5u_teid->teid);
-
-            /*
-             * The PGW-U is known already (SGW relocation: S1 handover, X2
-             * path switch, TAU), so no S5 Create Session Response follows
-             * to complete the UL PDR: strip the S1-U GTP-U header before
-             * re-encapsulating towards the PGW, as
-             * sgwc_s5c_handle_create_session_response() does otherwise.
-             */
-            if (ul_tunnel->pdr) {
-                ul_tunnel->pdr->outer_header_removal_len = 1;
-                ul_tunnel->pdr->outer_header_removal.description =
-                    OGS_PFCP_OUTER_HEADER_REMOVAL_GTPU_UDP_IP;
-            }
 
             rv = ogs_gtp2_f_teid_to_ip(pgw_s5u_teid, &ul_tunnel->remote_ip);
             if (rv != OGS_OK) {
@@ -525,6 +528,11 @@ void sgwc_s11_handle_modify_bearer_request(
             cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
             break;
         }
+        if (ogs_gtp2_f_teid_check(&req->bearer_contexts_to_be_modified[i].
+                    s1_u_enodeb_f_teid) != OGS_OK) {
+            cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+            break;
+        }
 
         bearer = sgwc_bearer_find_by_ue_ebi(sgwc_ue,
                     req->bearer_contexts_to_be_modified[i].eps_bearer_id.u8);
@@ -627,7 +635,8 @@ void sgwc_s11_handle_modify_bearer_request(
                 sess->id, current_xact,
                 (unsigned long long)current_xact->modify_flags, bearer->ebi);
 
-        sgwc_bearer_link_to_modify(bearer, current_xact);
+        ogs_list_add(&current_xact->bearer_to_modify_list,
+                        &bearer->to_modify_node);
     }
 
     if (i == 0) {
@@ -637,7 +646,7 @@ void sgwc_s11_handle_modify_bearer_request(
 
     if (req->user_location_information.presence == 1) {
         decoded = ogs_gtp2_parse_uli(&uli, &req->user_location_information);
-        if (req->user_location_information.len == decoded) {
+        if (decoded > 0 && req->user_location_information.len == decoded) {
             sgwc_ue->uli_presence = true;
 
             ogs_nas_to_plmn_id(&sgwc_ue->e_tai.plmn_id, &uli.tai.nas_plmn_id);
@@ -757,11 +766,61 @@ void sgwc_s11_handle_delete_session_request(
      ********************/
     ogs_assert(sgwc_ue);
     ogs_assert(sess);
-    ogs_assert(sess->gnode);
     ogs_info("    MME_S11_TEID[%d] SGW_S11_TEID[%d]",
         sgwc_ue->mme_s11_teid, sgwc_ue->sgw_s11_teid);
     ogs_info("    SGW_S5C_TEID[0x%x] PGW_S5C_TEID[0x%x]",
         sess->sgw_s5c_teid, sess->pgw_s5c_teid);
+
+    if (!sess->gnode) {
+        /*
+         * The PGW(SMF) S5/S8 GTP-C peer for this session was never
+         * established (e.g. the Create Session toward the PGW never
+         * completed), so the Delete Session Request cannot be forwarded
+         * to the PGW.
+         *
+         * Instead of aborting, tear down the local SGW-U(PFCP) state so
+         * that stale F-TEIDs do not linger on the SGW-U, and answer the
+         * MME. The Sxa Session Deletion Response handler converts the
+         * carried Delete Session Request into a Delete Session Response,
+         * sends it to the MME and removes the session context.
+         */
+        ogs_error("No PGW GTP-C peer; deleting session locally "
+                "[IMSI:%s, EBI:%d]",
+                sgwc_ue->imsi_bcd, req->linked_eps_bearer_id.u8);
+
+        if (sess->pfcp_node) {
+            ogs_assert(OGS_OK ==
+                sgwc_pfcp_send_session_deletion_request(
+                    sess, s11_xact->id, gtpbuf));
+        } else {
+            /*
+             * No SGW-U(PFCP) peer either: there is no reachable SGW-U,
+             * so there are no orphan F-TEIDs to clean up remotely and
+             * nothing can leak. Acknowledge the MME and drop the local
+             * context.
+             *
+             * Cause is REQUEST_ACCEPTED (not an error) because the
+             * session WAS found and IS being deleted here; the MME's
+             * Delete Session Request is fully satisfied. Returning an
+             * error cause would be inaccurate and could make the MME
+             * retry or leave its bearer context stuck.
+             *
+             * NOTE: ogs_gtp_send_error_message() is just the generic
+             * helper for building a cause-only GTP-C response; despite
+             * the name it is the idiomatic way to emit this minimal
+             * Delete Session Response (see the cleanup: path below).
+             */
+            ogs_error("No SGW-U PFCP peer; removing session context "
+                    "[IMSI:%s, EBI:%d]",
+                    sgwc_ue->imsi_bcd, req->linked_eps_bearer_id.u8);
+            ogs_gtp_send_error_message(
+                    s11_xact, sgwc_ue->mme_s11_teid,
+                    OGS_GTP2_DELETE_SESSION_RESPONSE_TYPE,
+                    OGS_GTP2_CAUSE_REQUEST_ACCEPTED);
+            sgwc_sess_remove(sess);
+        }
+        return;
+    }
 
     if (indication &&
         indication->operation_indication == 0 &&
@@ -894,10 +953,19 @@ void sgwc_s11_handle_create_bearer_response(
     if (rsp->bearer_contexts.s1_u_enodeb_f_teid.presence == 0) {
         ogs_error("No eNB TEID");
         cause_value = OGS_GTP2_CAUSE_CONDITIONAL_IE_MISSING;
+    } else if (ogs_gtp2_f_teid_check(
+                &rsp->bearer_contexts.s1_u_enodeb_f_teid) != OGS_OK) {
+        cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
     }
     if (rsp->bearer_contexts.s4_u_sgsn_f_teid.presence == 0) {
         ogs_error("No SGW TEID");
         cause_value = OGS_GTP2_CAUSE_CONDITIONAL_IE_MISSING;
+    } else if (rsp->bearer_contexts.s4_u_sgsn_f_teid.len <
+            OGS_GTP2_F_TEID_HDR_LEN) {
+        /* Only the TEID is used to correlate the bearer */
+        ogs_error("Invalid SGW TEID length [%d]",
+                rsp->bearer_contexts.s4_u_sgsn_f_teid.len);
+        cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
     }
 
     if (rsp->cause.presence == 0) {
@@ -1018,7 +1086,7 @@ void sgwc_s11_handle_create_bearer_response(
 
     if (rsp->user_location_information.presence == 1) {
         decoded = ogs_gtp2_parse_uli(&uli, &rsp->user_location_information);
-        if (rsp->user_location_information.len == decoded) {
+        if (decoded > 0 && rsp->user_location_information.len == decoded) {
             sgwc_ue->uli_presence = true;
 
             ogs_nas_to_plmn_id(&sgwc_ue->e_tai.plmn_id, &uli.tai.nas_plmn_id);
@@ -1077,7 +1145,13 @@ void sgwc_s11_handle_update_bearer_response(
      ********************/
     ogs_assert(s11_xact);
     s5c_xact = ogs_gtp_xact_find_by_id(s11_xact->assoc_xact_id);
-    ogs_assert(s5c_xact);
+    if (!s5c_xact) {
+        ogs_warn("No S5-C transaction for Update Bearer Response [XID:%d]",
+                s11_xact->xid);
+        rv = ogs_gtp_xact_commit(s11_xact);
+        ogs_expect(rv == OGS_OK);
+        return;
+    }
 
     if (s11_xact->xid & OGS_GTP_CMD_XACT_ID) {
         /* MME received Bearer Resource Modification Request */
@@ -1237,10 +1311,11 @@ void sgwc_s11_handle_delete_bearer_response(
      ********************/
     ogs_assert(s11_xact);
     s5c_xact = ogs_gtp_xact_find_by_id(s11_xact->assoc_xact_id);
-    ogs_assert(s5c_xact);
+    /* s5c_xact may be NULL; handled after the transaction is committed. */
 
     if (s11_xact->xid & OGS_GTP_CMD_XACT_ID) {
         /* MME received Bearer Resource Modification Request */
+        ogs_assert(s5c_xact);
         ogs_assert(s5c_xact->data);
         bearer_id = OGS_POINTER_TO_UINT(s5c_xact->data);
         ogs_assert(bearer_id >= OGS_MIN_POOL_ID &&
@@ -1275,6 +1350,55 @@ void sgwc_s11_handle_delete_bearer_response(
     rv = ogs_gtp_xact_commit(s11_xact);
     ogs_expect(rv == OGS_OK);
 
+    if (!s5c_xact) {
+        /*
+         * The S5-C transaction of a relayed (PGW-initiated) Delete
+         * Bearer Request has already expired, e.g. the Delete Bearer
+         * Response was delayed by paging an ECM-IDLE UE. There is
+         * nothing to relay back to the PGW anymore, but the local PFCP
+         * session/bearer removal still has to be completed. (This
+         * previously hit ogs_assert(s5c_xact) and crashed the SGW-C.)
+         */
+        ogs_warn("S5-C transaction has already been removed");
+        if (!bearer || !sess) {
+            ogs_error("No Bearer/Session context after S5-C transaction "
+                    "expiry; nothing to clean up");
+            return;
+        }
+
+        /*
+         * The Cause is logged for observability only, mirroring the
+         * normal relay path below: the local PFCP removal is performed
+         * regardless of the Cause. This is PGW-initiated bearer
+         * deactivation - the PGW deletes its side of the bearer in any
+         * case, so keeping the local state on a failure Cause would
+         * leave the SGW forwarding into a dead S5-U tunnel.
+         */
+        if (rsp->cause.presence) {
+            ogs_gtp2_cause_t *cause = rsp->cause.data;
+            ogs_assert(cause);
+            if (cause->value != OGS_GTP2_CAUSE_REQUEST_ACCEPTED)
+                ogs_error("GTP Cause [Value:%d]", cause->value);
+        } else
+            ogs_error("No Cause");
+
+        /*
+         * The Linked EPS Bearer ID may be absent from the Response even
+         * though the Request carried it - see the comment in the normal
+         * relay path below. Decide from the local bearer context.
+         */
+        if (bearer == sgwc_default_bearer_in_sess(sess))
+            ogs_assert(OGS_OK ==
+                sgwc_pfcp_send_session_deletion_request(
+                    sess, OGS_INVALID_POOL_ID, NULL));
+        else
+            ogs_assert(OGS_OK ==
+                sgwc_pfcp_send_bearer_modification_request(
+                    bearer, OGS_INVALID_POOL_ID, NULL,
+                    OGS_PFCP_MODIFY_REMOVE));
+        return;
+    }
+
     /************************
      * Check SGWC-UE Context
      ************************/
@@ -1296,9 +1420,9 @@ void sgwc_s11_handle_delete_bearer_response(
     if (cause_value != OGS_GTP2_CAUSE_REQUEST_ACCEPTED)
         goto cleanup;
 
-    if (rsp->linked_eps_bearer_id.presence) {
+    if (bearer == sgwc_default_bearer_in_sess(sess)) {
        /*
-        * << Linked EPS Bearer ID >>
+        * << DEFAULT BEARER >>
         *
         * 1. SMF sends Delete Bearer Request(DEFAULT BEARER) to SGW/MME.
         * 2. MME sends Delete Bearer Response to SGW/SMF.
@@ -1307,6 +1431,19 @@ void sgwc_s11_handle_delete_bearer_response(
         *
         * 1. SMF sends Delete Bearer Request(DEFAULT BEARER) to ePDG.
         * 2. ePDG sends Delete Bearer Response(DEFAULT BEARER) to SMF.
+        *
+        * This used to be decided by the Linked EPS Bearer ID of the
+        * Response, but the peer is not required to echo it when it rejects
+        * the procedure: an MME that cannot page an ECM-IDLE UE answers with
+        * a Cause-only Delete Bearer Response. The deletion of the PDN
+        * connection then took the dedicated bearer path below, which
+        * removed the default bearer while leaving an empty sgwc_sess_t in
+        * sgwc_ue->sess_list.
+        *
+        * The bearer comes from the transaction of the Delete Bearer Request
+        * that the SGW-C relayed, so the local context alone identifies the
+        * procedure. This matches how the Error Indication is handled in
+        * sgwc_sxa_handle_session_report_request().
         */
         if (rsp->cause.presence) {
             ogs_gtp2_cause_t *cause = rsp->cause.data;
@@ -1326,7 +1463,7 @@ void sgwc_s11_handle_delete_bearer_response(
                 sess, s5c_xact->id, gtpbuf));
     } else {
        /*
-        * << EPS Bearer IDs >>
+        * << DEDICATED BEARER >>
         *
         * 1. MME sends Bearer Resource Command to SGW/SMF.
         * 2. SMF sends Delete Bearer Request(DEDICATED BEARER) to SGW/MME.
@@ -1431,6 +1568,17 @@ void sgwc_s11_handle_release_access_bearers_request(
 
     ogs_list_for_each(&sgwc_ue->sess_list, sess) {
 
+        /*
+         * A PDN connection is never expected to lose its last bearer while
+         * staying in sgwc_ue->sess_list. Keep the assert, but identify the
+         * PDN connection first - the assert alone does not tell which one
+         * it was.
+         */
+        if (ogs_list_count(&sess->bearer_list) == 0)
+            ogs_fatal("No Bearer [imsi:%s sess_id:%d apn:%s "
+                    "sgw_s5c_teid:0x%x pgw_s5c_teid:0x%x]",
+                    sgwc_ue->imsi_bcd, sess->id, sess->session.name,
+                    sess->sgw_s5c_teid, sess->pgw_s5c_teid);
         ogs_assert(ogs_list_count(&sess->bearer_list));
         ogs_info("    sess_id=%d xact=%p", sess->id, s11_xact);
         ogs_assert(OGS_OK ==
@@ -1586,15 +1734,37 @@ void sgwc_s11_handle_create_indirect_data_forwarding_tunnel_request(
         ogs_assert(sess);
 
         if (req->bearer_contexts[i].s1_u_enodeb_f_teid.presence) {
+            if (ogs_gtp2_f_teid_check(
+                    &req->bearer_contexts[i].s1_u_enodeb_f_teid) != OGS_OK) {
+                cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+                goto cleanup;
+            }
             req_teid = req->bearer_contexts[i].s1_u_enodeb_f_teid.data;
             ogs_assert(req_teid);
 
-            tunnel = sgwc_tunnel_add(bearer,
+            /*
+             * If the indirect data forwarding tunnel of the previous
+             * handover has not been deleted -- the MME does not always
+             * send Delete Indirect Data Forwarding Tunnel Request --
+             * re-use it.
+             *
+             * OGS_MAX_NUM_OF_PDR is dimensioned for a single forwarding
+             * pair per bearer, so allocating a new PDR/FAR on every
+             * handover exhausts the PDR pool of the session.
+             */
+            tunnel = sgwc_tunnel_find_by_interface_type(bearer,
                     OGS_GTP2_F_TEID_SGW_GTP_U_FOR_DL_DATA_FORWARDING);
-            if (!tunnel) {
-                ogs_error("sgwc_tunnel_add() failed");
-                cause_value = OGS_GTP2_CAUSE_SYSTEM_FAILURE;
-                goto cleanup;
+            if (tunnel) {
+                ogs_error("[%s] Re-use indirect DL tunnel [EBI:%d]",
+                        sgwc_ue->imsi_bcd, bearer->ebi);
+            } else {
+                tunnel = sgwc_tunnel_add(bearer,
+                        OGS_GTP2_F_TEID_SGW_GTP_U_FOR_DL_DATA_FORWARDING);
+                if (!tunnel) {
+                    ogs_error("sgwc_tunnel_add() failed");
+                    cause_value = OGS_GTP2_CAUSE_SYSTEM_FAILURE;
+                    goto cleanup;
+                }
             }
 
             tunnel->remote_teid = be32toh(req_teid->teid);
@@ -1634,15 +1804,28 @@ void sgwc_s11_handle_create_indirect_data_forwarding_tunnel_request(
         }
 
         if (req->bearer_contexts[i].s12_rnc_f_teid.presence) {
+            if (ogs_gtp2_f_teid_check(
+                    &req->bearer_contexts[i].s12_rnc_f_teid) != OGS_OK) {
+                cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+                goto cleanup;
+            }
             req_teid = req->bearer_contexts[i].s12_rnc_f_teid.data;
             ogs_assert(req_teid);
 
-            tunnel = sgwc_tunnel_add(bearer,
+            /* See the comment on the DL data forwarding tunnel above */
+            tunnel = sgwc_tunnel_find_by_interface_type(bearer,
                     OGS_GTP2_F_TEID_SGW_GTP_U_FOR_UL_DATA_FORWARDING);
-            if (!tunnel) {
-                ogs_error("sgwc_tunnel_add() failed");
-                cause_value = OGS_GTP2_CAUSE_SYSTEM_FAILURE;
-                goto cleanup;
+            if (tunnel) {
+                ogs_error("[%s] Re-use indirect UL tunnel [EBI:%d]",
+                        sgwc_ue->imsi_bcd, bearer->ebi);
+            } else {
+                tunnel = sgwc_tunnel_add(bearer,
+                        OGS_GTP2_F_TEID_SGW_GTP_U_FOR_UL_DATA_FORWARDING);
+                if (!tunnel) {
+                    ogs_error("sgwc_tunnel_add() failed");
+                    cause_value = OGS_GTP2_CAUSE_SYSTEM_FAILURE;
+                    goto cleanup;
+                }
             }
 
             tunnel->remote_teid = be32toh(req_teid->teid);
@@ -1685,6 +1868,11 @@ void sgwc_s11_handle_create_indirect_data_forwarding_tunnel_request(
     ogs_list_for_each(&sgwc_ue->sess_list, sess) {
         bool has_indirect = false;
 
+        if (ogs_list_count(&sess->bearer_list) == 0)
+            ogs_fatal("No Bearer [imsi:%s sess_id:%d apn:%s "
+                    "sgw_s5c_teid:0x%x pgw_s5c_teid:0x%x]",
+                    sgwc_ue->imsi_bcd, sess->id, sess->session.name,
+                    sess->sgw_s5c_teid, sess->pgw_s5c_teid);
         ogs_assert(ogs_list_count(&sess->bearer_list));
         ogs_list_for_each(&sess->bearer_list, bearer) {
             ogs_list_for_each(&bearer->tunnel_list, tunnel) {
@@ -1830,6 +2018,9 @@ void sgwc_s11_handle_bearer_resource_command(
 
     ogs_info("Bearer Resource Command");
 
+    s11_xact->linked_eps_bearer_id = cmd->linked_eps_bearer_id;
+    s11_xact->procedure_transaction_id = cmd->procedure_transaction_id;
+
     /************************
      * Check SGWC-UE Context
      ************************/
@@ -1893,8 +2084,23 @@ void sgwc_s11_handle_bearer_resource_command(
     ogs_assert(bearer);
     sess = sgwc_sess_find_by_id(bearer->sess_id);
     ogs_assert(sess);
-    ogs_assert(sess->gnode);
     ogs_assert(sgwc_ue);
+
+    if (!sess->gnode) {
+        /*
+         * The PGW(SMF) S5/S8 GTP-C peer was never established for this
+         * session, so the Bearer Resource Command cannot be forwarded to
+         * the PGW. Reject the procedure towards the MME instead of
+         * aborting.
+         */
+        ogs_error("No PGW GTP-C peer; rejecting Bearer Resource Command "
+                "[IMSI:%s]", sgwc_ue->imsi_bcd);
+        ogs_gtp_send_error_message(
+                s11_xact, sgwc_ue->mme_s11_teid,
+                OGS_GTP2_BEARER_RESOURCE_FAILURE_INDICATION_TYPE,
+                OGS_GTP2_CAUSE_CONTEXT_NOT_FOUND);
+        return;
+    }
 
     ogs_info("    MME_S11_TEID[%d] SGW_S11_TEID[%d]",
         sgwc_ue->mme_s11_teid, sgwc_ue->sgw_s11_teid);

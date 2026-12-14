@@ -95,6 +95,9 @@ typedef struct ogs_gtp_xact_s {
     void (*cb)(ogs_gtp_xact_t *, void *); /**< Local timer expiration handler */
     void            *data;          /**< Transaction Data */
 
+    /* Cleanup external references before teardown; must not delete the xact. */
+    void (*delete_cb)(ogs_gtp_xact_t *);
+
     int             step;           /**< Current step in the sequence.
                                          1 : Initial
                                          2 : Triggered
@@ -119,6 +122,10 @@ typedef struct ogs_gtp_xact_s {
     ogs_pool_id_t   assoc_xact_id;  /**< Associated GTP transaction ID */
     void            *pfcp_xact;     /**< Associated PFCP transaction */
 
+    /* Bearer Resource Command IEs, echoed in Bearer Resource Failure Indication */
+    ogs_gtp2_tlv_ebi_t linked_eps_bearer_id;
+    ogs_gtp2_tlv_pti_t procedure_transaction_id;
+
     ogs_pool_id_t   enb_ue_id;
 
 #define OGS_GTP_MODIFY_TFT_UPDATE ((uint64_t)1<<0)
@@ -126,7 +133,7 @@ typedef struct ogs_gtp_xact_s {
     uint64_t        update_flags;
 
 #define OGS_GTP_DELETE_NO_ACTION                                1
-#define OGS_GTP_DELETE_SEND_AUTHENTICATION_REQUEST              2
+#define OGS_GTP_DELETE_SEND_UPDATE_LOCATION_REQUEST             2
 #define OGS_GTP_DELETE_SEND_DETACH_ACCEPT                       3
 #define OGS_GTP_DELETE_SEND_DEACTIVATE_BEARER_CONTEXT_REQUEST   4
 #define OGS_GTP_DELETE_SEND_RELEASE_WITH_UE_CONTEXT_REMOVE      5
@@ -134,7 +141,6 @@ typedef struct ogs_gtp_xact_s {
 #define OGS_GTP_DELETE_HANDLE_PDN_CONNECTIVITY_REQUEST          7
 #define OGS_GTP_DELETE_IN_PATH_SWITCH_REQUEST                   8
 #define OGS_GTP_DELETE_SEND_TAU_ACCEPT                          9
-#define OGS_GTP_DELETE_IN_S10_HANDOVER                          10
 
     int             delete_action;
 
@@ -146,22 +152,16 @@ typedef struct ogs_gtp_xact_s {
 
 #define OGS_GTP_DELETE_INDIRECT_HANDOVER_COMPLETE 1
 #define OGS_GTP_DELETE_INDIRECT_HANDOVER_CANCEL 2
-#define OGS_GTP_DELETE_INDIRECT_S10_TARGET 3    /* TS 23.401 step 21a */
-#define OGS_GTP_DELETE_INDIRECT_S10_SOURCE 4    /* TS 23.401 step 20a */
-#define OGS_GTP_DELETE_INDIRECT_S10_CANCEL 5    /* source: relocation not completed */
     int             delete_indirect_action;
 
 #define OGS_GTP_CREATE_IN_ATTACH_REQUEST 1
 #define OGS_GTP_CREATE_IN_UPLINK_NAS_TRANSPORT 2
 #define OGS_GTP_CREATE_IN_PATH_SWITCH_REQUEST 3
 #define OGS_GTP_CREATE_IN_TRACKING_AREA_UPDATE 4 /* 3GPP TS 33.401 9.1.2 */
-#define OGS_GTP_CREATE_IN_S10_HANDOVER 5 /* TS 23.401 5.5.1.2.2 step 4 */
     int             create_action;
 
 #define OGS_GTP_MODIFY_IN_PATH_SWITCH_REQUEST 1
 #define OGS_GTP_MODIFY_IN_E_RAB_MODIFICATION 2
-#define OGS_GTP_MODIFY_IN_S10_HANDOVER 3        /* MME: TS 23.401 step 16 */
-#define OGS_GTP_MODIFY_IN_S1_HANDOVER_SGW_RELOCATION 4  /* SGW-C: step 16a */
     int             modify_action;
 } ogs_gtp_xact_t;
 

@@ -93,11 +93,11 @@ ogs_pkbuf_t *smf_s5c_build_create_session_response(
         ogs_error("ogs_gtp2_sockaddr_to_f_teid() failed");
         goto cleanup;
     }
-    rsp->pgw_s5_s8__s2a_s2b_f_teid_for_pmip_based_interface_or_for_gtp_based_control_plane_interface.
+    rsp->pgw_s5_s8_s2a_s2b_f_teid_for_pmip_based_interface_or_for_gtp_based_control_plane_interface.
         presence = 1;
-    rsp->pgw_s5_s8__s2a_s2b_f_teid_for_pmip_based_interface_or_for_gtp_based_control_plane_interface.
+    rsp->pgw_s5_s8_s2a_s2b_f_teid_for_pmip_based_interface_or_for_gtp_based_control_plane_interface.
         data = &smf_s5c_teid;
-    rsp->pgw_s5_s8__s2a_s2b_f_teid_for_pmip_based_interface_or_for_gtp_based_control_plane_interface.
+    rsp->pgw_s5_s8_s2a_s2b_f_teid_for_pmip_based_interface_or_for_gtp_based_control_plane_interface.
         len = len;
 
     /* PDN Address Allocation */
@@ -139,8 +139,8 @@ ogs_pkbuf_t *smf_s5c_build_create_session_response(
     /* PCO */
     if (sess->gtp.ue_pco.presence &&
             sess->gtp.ue_pco.len && sess->gtp.ue_pco.data) {
-        pco_len = smf_pco_build(
-                pco_buf, sess->gtp.ue_pco.data, sess->gtp.ue_pco.len);
+        pco_len = smf_pco_build(pco_buf, OGS_MAX_PCO_LEN,
+                sess->gtp.ue_pco.data, sess->gtp.ue_pco.len);
         if (pco_len <= 0) {
             ogs_error("smf_pco_build() failed");
             ogs_log_hexdump(OGS_LOG_ERROR,
@@ -155,17 +155,17 @@ ogs_pkbuf_t *smf_s5c_build_create_session_response(
     /* APCO */
     if (sess->gtp.ue_apco.presence &&
             sess->gtp.ue_apco.len && sess->gtp.ue_apco.data) {
-        apco_len = smf_pco_build(
-                apco_buf, sess->gtp.ue_apco.data, sess->gtp.ue_apco.len);
+        apco_len = smf_pco_build(apco_buf, OGS_MAX_PCO_LEN,
+                sess->gtp.ue_apco.data, sess->gtp.ue_apco.len);
         if (apco_len <= 0) {
             ogs_error("smf_pco_build() failed");
             ogs_log_hexdump(OGS_LOG_ERROR,
                     sess->gtp.ue_apco.data, sess->gtp.ue_apco.len);
             goto cleanup;
         }
-        rsp->additional_protocol_configuration_options.presence = 1;
-        rsp->additional_protocol_configuration_options.data = apco_buf;
-        rsp->additional_protocol_configuration_options.len = apco_len;
+        rsp->additional_protocol_configuration_options_apco.presence = 1;
+        rsp->additional_protocol_configuration_options_apco.data = apco_buf;
+        rsp->additional_protocol_configuration_options_apco.len = apco_len;
     }
 
     /* ePCO */
@@ -173,8 +173,8 @@ ogs_pkbuf_t *smf_s5c_build_create_session_response(
             sess->gtp.ue_epco.len && sess->gtp.ue_epco.data) {
         epco_buf = ogs_calloc(OGS_MAX_EPCO_LEN, sizeof(uint8_t));
         ogs_assert(epco_buf);
-        epco_len = smf_pco_build(
-                epco_buf, sess->gtp.ue_epco.data, sess->gtp.ue_epco.len);
+        epco_len = smf_pco_build(epco_buf, OGS_MAX_EPCO_LEN,
+                sess->gtp.ue_epco.data, sess->gtp.ue_epco.len);
         if (epco_len <= 0) {
             ogs_error("smf_pco_build() failed");
             ogs_log_hexdump(OGS_LOG_ERROR,
@@ -304,8 +304,8 @@ ogs_pkbuf_t *smf_s5c_build_delete_session_response(
     /* PCO */
     if (sess->gtp.ue_pco.presence &&
             sess->gtp.ue_pco.len && sess->gtp.ue_pco.data) {
-        pco_len = smf_pco_build(
-                pco_buf, sess->gtp.ue_pco.data, sess->gtp.ue_pco.len);
+        pco_len = smf_pco_build(pco_buf, OGS_MAX_PCO_LEN,
+                sess->gtp.ue_pco.data, sess->gtp.ue_pco.len);
         if (pco_len <= 0) {
             ogs_error("smf_pco_build() failed");
             ogs_log_hexdump(OGS_LOG_ERROR,
@@ -322,8 +322,8 @@ ogs_pkbuf_t *smf_s5c_build_delete_session_response(
             sess->gtp.ue_epco.len && sess->gtp.ue_epco.data) {
         epco_buf = ogs_calloc(OGS_MAX_EPCO_LEN, sizeof(uint8_t));
         ogs_assert(epco_buf);
-        epco_len = smf_pco_build(
-                epco_buf, sess->gtp.ue_epco.data, sess->gtp.ue_epco.len);
+        epco_len = smf_pco_build(epco_buf, OGS_MAX_EPCO_LEN,
+                sess->gtp.ue_epco.data, sess->gtp.ue_epco.len);
         if (epco_len <= 0) {
             ogs_error("smf_pco_build() failed");
             ogs_log_hexdump(OGS_LOG_ERROR,

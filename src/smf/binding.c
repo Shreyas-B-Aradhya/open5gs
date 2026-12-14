@@ -192,37 +192,21 @@ void smf_bearer_binding(smf_sess_t *sess)
                     ul_pdr->f_teid.ch = 1;
                     ul_pdr->f_teid_len = 1;
                 } else {
-                    ogs_gtpu_resource_t *resource = NULL;
-                    resource = ogs_pfcp_find_gtpu_resource(
-                            &sess->pfcp_node->gtpu_resource_list,
-                            sess->session.name, ul_pdr->src_if);
-                    if (resource) {
-                        ogs_user_plane_ip_resource_info_to_sockaddr(
-                                &resource->info,
-                                &bearer->pgw_s5u_addr, &bearer->pgw_s5u_addr6);
-                        if (resource->info.teidri)
-                            bearer->pgw_s5u_teid = OGS_PFCP_GTPU_INDEX_TO_TEID(
-                                    ul_pdr->teid, resource->info.teidri,
-                                    resource->info.teid_range);
-                        else
-                            bearer->pgw_s5u_teid = ul_pdr->teid;
-                    } else {
-                        ogs_assert(sess->pfcp_node->addr_list);
-                        if (sess->pfcp_node->addr_list->ogs_sa_family ==
-                                AF_INET)
-                            ogs_assert(OGS_OK ==
-                                ogs_copyaddrinfo(&bearer->pgw_s5u_addr,
-                                    sess->pfcp_node->addr_list));
-                        else if (sess->pfcp_node->addr_list->ogs_sa_family ==
-                                AF_INET6)
-                            ogs_assert(OGS_OK ==
-                                ogs_copyaddrinfo(&bearer->pgw_s5u_addr6,
-                                    sess->pfcp_node->addr_list));
-                        else
-                            ogs_assert_if_reached();
+                    ogs_assert(sess->pfcp_node->addr_list);
+                    if (sess->pfcp_node->addr_list->ogs_sa_family ==
+                            AF_INET)
+                        ogs_assert(OGS_OK ==
+                            ogs_copyaddrinfo(&bearer->pgw_s5u_addr,
+                                sess->pfcp_node->addr_list));
+                    else if (sess->pfcp_node->addr_list->ogs_sa_family ==
+                            AF_INET6)
+                        ogs_assert(OGS_OK ==
+                            ogs_copyaddrinfo(&bearer->pgw_s5u_addr6,
+                                sess->pfcp_node->addr_list));
+                    else
+                        ogs_assert_if_reached();
 
-                        bearer->pgw_s5u_teid = ul_pdr->teid;
-                    }
+                    bearer->pgw_s5u_teid = ul_pdr->teid;
 
                     ogs_assert(OGS_OK ==
                         ogs_pfcp_sockaddr_to_f_teid(
@@ -339,6 +323,12 @@ void smf_bearer_binding(smf_sess_t *sess)
 
                 rv = ogs_ipfw_compile_rule(
                         &pf->ipfw_rule, pf->flow_description);
+                if (rv != OGS_OK) {
+                    ogs_error("Invalid Flow-Description[%s]",
+                            pf->flow_description);
+                    smf_pf_remove(pf);
+                    break;
+                }
 /*
  * Refer to lib/ipfw/ogs-ipfw.h
  * Issue #338
@@ -355,13 +345,6 @@ void smf_bearer_binding(smf_sess_t *sess)
  */
                 if (flow->direction == OGS_FLOW_UPLINK_ONLY)
                     ogs_ipfw_rule_swap(&pf->ipfw_rule);
-
-                if (rv != OGS_OK) {
-                    ogs_error("Invalid Flow-Description[%s]",
-                            pf->flow_description);
-                    smf_pf_remove(pf);
-                    break;
-                }
 
                 /*
                  * To add a flow to an existing tft.
@@ -559,9 +542,16 @@ void smf_qos_flow_binding(smf_sess_t *sess)
 
     ogs_list_init(&sess->qos_flow_to_modify_list);
 
+    /* New binding: the binding_* fields of earlier ones are stale */
+    sess->qos_binding_seq++;
+    if (sess->qos_binding_seq == 0)
+        sess->qos_binding_seq = 1;
+    sess->qos_binding_active = true;
+
     for (i = 0; i < sess->policy.num_of_pcc_rule; i++) {
         smf_bearer_t *qos_flow = NULL;
         ogs_pcc_rule_t *pcc_rule = &sess->policy.pcc_rule[i];
+        bool pf_replaced = false;
 
         ogs_assert(pcc_rule);
         if (pcc_rule->id == NULL) {
@@ -641,49 +631,48 @@ void smf_qos_flow_binding(smf_sess_t *sess)
                 memcpy(&qos_flow->qos, &pcc_rule->qos, sizeof(ogs_qos_t));
 
                 qos_flow_created = true;
+            }
 
-            } else {
-                ogs_assert(strcmp(qos_flow->pcc_rule.id, pcc_rule->id) == 0);
+            /*
+             * A PCC rule provided again with flow information replaces the
+             * rule's service data flow filters (TS 29.512 4.2.3.x/4.2.4.x:
+             * PCC rule modification). Adding only kept every earlier filter:
+             * on an audio->video re-INVITE rtpengine moved the audio leg to
+             * new ports, and the audio QoS rule got packet filters 5-8 next
+             * to the stale 1-4. A PCC rule provided without flow information
+             * keeps its filters. Same as smf_bearer_binding() for EPC.
+             */
+            if (qos_flow_created == false && pcc_rule->num_of_flow > 0) {
+                int num_of_match = 0;
 
-                /*
-                 * Check if any MBR/GBR value is non-zero. This indicates that
-                 * the flow might require GBR/MBR-specific handling.
-                 */
-                if (pcc_rule->qos.mbr.downlink || pcc_rule->qos.mbr.uplink ||
-                    pcc_rule->qos.gbr.downlink || pcc_rule->qos.gbr.uplink) {
+                for (j = 0; j < pcc_rule->num_of_flow; j++) {
+                    ogs_flow_t *flow = &pcc_rule->flow[j];
+                    if (flow && flow->description && smf_pf_find_by_flow(
+                                qos_flow, flow->direction, flow->description))
+                        num_of_match++;
+                }
 
-                    /*
-                     * If new packet filters are being added, or if any MBR/GBR
-                     * field differs from what is currently set, then we must
-                     * update the QoS parameters.
-                     */
-                    if ((ogs_list_count(&qos_flow->pf_to_add_list) > 0) ||
-                        (qos_flow->qos.mbr.downlink != pcc_rule->qos.mbr.downlink) ||
-                        (qos_flow->qos.mbr.uplink != pcc_rule->qos.mbr.uplink) ||
-                        (qos_flow->qos.gbr.downlink != pcc_rule->qos.gbr.downlink) ||
-                        (qos_flow->qos.gbr.uplink != pcc_rule->qos.gbr.uplink)) {
-
-                        /*
-                         * Update the QoS parameters so that the GBR QoS Flow
-                         * Information IE is properly encoded in the upcoming
-                         * signaling (NGAP/PFCP) messages.
-                         */
-                        memcpy(&qos_flow->qos, &pcc_rule->qos, sizeof(ogs_qos_t));
-
-                        /*
-                         * Setting 'qos_presence' to true triggers encoding of
-                         * the QoS IE in the subsequent Bearer Request message.
-                         */
-                        qos_presence = true;
-                    }
+                if (num_of_match != pcc_rule->num_of_flow ||
+                    ogs_list_count(&qos_flow->pf_list) !=
+                        pcc_rule->num_of_flow) {
+                    ogs_info("PCC rule [%s] QFI[%d] flows changed "
+                            "(%d of %d matched, %d installed) - "
+                            "replacing packet filters",
+                            pcc_rule->id, qos_flow->qfi, num_of_match,
+                            pcc_rule->num_of_flow,
+                            ogs_list_count(&qos_flow->pf_list));
+                    smf_pf_remove_all(qos_flow);
+                    pf_replaced = true;
                 }
             }
 
         /*
-         * We only use the method of adding a flow to an existing tft.
+         * Only filters not yet installed are added (all of them after a
+         * replace above).
          *
          * EPC: OGS_GTP2_TFT_CODE_ADD_PACKET_FILTERS_TO_EXISTING_TFT
-         * 5GC: OGS_NAS_QOS_CODE_MODIFY_EXISTING_QOS_RULE_AND_ADD_PACKET_FILTERS
+         * 5GC: OGS_NAS_QOS_CODE_MODIFY_EXISTING_QOS_RULE_AND_ADD_PACKET_FILTERS,
+         *      ..._AND_REPLACE_ALL_PACKET_FILTERS after a replace
          */
             ogs_list_init(&qos_flow->pf_to_add_list);
 
@@ -727,6 +716,12 @@ void smf_qos_flow_binding(smf_sess_t *sess)
 
                 rv = ogs_ipfw_compile_rule(
                         &pf->ipfw_rule, pf->flow_description);
+                if (rv != OGS_OK) {
+                    ogs_error("Invalid Flow-Description[%s]",
+                            pf->flow_description);
+                    smf_pf_remove(pf);
+                    break;
+                }
 /*
  * Refer to lib/ipfw/ogs-ipfw.h
  * Issue #338
@@ -744,13 +739,6 @@ void smf_qos_flow_binding(smf_sess_t *sess)
                 if (flow->direction == OGS_FLOW_UPLINK_ONLY)
                     ogs_ipfw_rule_swap(&pf->ipfw_rule);
 
-                if (rv != OGS_OK) {
-                    ogs_error("Invalid Flow-Description[%s]",
-                            pf->flow_description);
-                    smf_pf_remove(pf);
-                    break;
-                }
-
                 /*
                  * To add a flow to an existing tft.
                  *
@@ -759,8 +747,77 @@ void smf_qos_flow_binding(smf_sess_t *sess)
                 ogs_list_add(&qos_flow->pf_to_add_list, &pf->to_add_node);
             }
 
+            /*
+             * Issue #4526
+             *
+             * 'pf_to_add_list' is rebuilt above, so an existing QoS flow
+             * has to be compared after the rebuild. Before it, the list
+             * still holds the packet filters of the previous binding.
+             */
+            if (qos_flow_created == false) {
+                ogs_assert(strcmp(qos_flow->pcc_rule.id, pcc_rule->id) == 0);
+
+                /*
+                 * ARP can change on its own (e.g. AF resPrio/preemptCap/
+                 * preemptVuln over N5), regardless of MBR/GBR.
+                 */
+                if (qos_flow->qos.arp.priority_level !=
+                        pcc_rule->qos.arp.priority_level ||
+                    qos_flow->qos.arp.pre_emption_capability !=
+                        pcc_rule->qos.arp.pre_emption_capability ||
+                    qos_flow->qos.arp.pre_emption_vulnerability !=
+                        pcc_rule->qos.arp.pre_emption_vulnerability) {
+                    ogs_info("QoS Flow[QFI:%d] ARP[%d:%d:%d] -> [%d:%d:%d]",
+                            qos_flow->qfi,
+                            qos_flow->qos.arp.priority_level,
+                            qos_flow->qos.arp.pre_emption_capability,
+                            qos_flow->qos.arp.pre_emption_vulnerability,
+                            pcc_rule->qos.arp.priority_level,
+                            pcc_rule->qos.arp.pre_emption_capability,
+                            pcc_rule->qos.arp.pre_emption_vulnerability);
+                    qos_flow->qos.arp = pcc_rule->qos.arp;
+                    qos_presence = true;
+                }
+
+                /*
+                 * Check if any MBR/GBR value is non-zero. This indicates that
+                 * the flow might require GBR/MBR-specific handling.
+                 */
+                if (pcc_rule->qos.mbr.downlink || pcc_rule->qos.mbr.uplink ||
+                    pcc_rule->qos.gbr.downlink || pcc_rule->qos.gbr.uplink) {
+
+                    /*
+                     * Only a changed MBR/GBR value is a QoS change. New or
+                     * replaced packet filters alone change the QoS rule, not
+                     * the QoS flow: they go in the QoS rules IE (TS 24.501
+                     * 9.11.4.13) without a QoS flow description modify
+                     * (9.11.4.12) and without re-sending the QoS flow to the
+                     * RAN (TS 23.502 4.3.3.2).
+                     */
+                    if ((qos_flow->qos.mbr.downlink != pcc_rule->qos.mbr.downlink) ||
+                        (qos_flow->qos.mbr.uplink != pcc_rule->qos.mbr.uplink) ||
+                        (qos_flow->qos.gbr.downlink != pcc_rule->qos.gbr.downlink) ||
+                        (qos_flow->qos.gbr.uplink != pcc_rule->qos.gbr.uplink)) {
+
+                        /*
+                         * Update the QoS parameters so that the GBR QoS Flow
+                         * Information IE is properly encoded in the upcoming
+                         * signaling (NGAP/PFCP) messages.
+                         */
+                        memcpy(&qos_flow->qos, &pcc_rule->qos, sizeof(ogs_qos_t));
+
+                        /*
+                         * Setting 'qos_presence' to true triggers encoding of
+                         * the QoS IE in the subsequent Bearer Request message.
+                         */
+                        qos_presence = true;
+                    }
+                }
+            }
+
             if (qos_flow_created == false &&
                 qos_presence == false &&
+                pf_replaced == false &&
                 ogs_list_count(&qos_flow->pf_to_add_list) == 0) {
                 ogs_warn("No need to send 'Session Modification Request'");
                 ogs_warn("qos_flow_created:%d, qos_presence:%d, rule_count:%d",
@@ -769,25 +826,38 @@ void smf_qos_flow_binding(smf_sess_t *sess)
                 continue;
             }
 
+            qos_flow->binding_seq = sess->qos_binding_seq;
+
             if (qos_flow_created == true) {
                 smf_bearer_tft_update(qos_flow);
                 smf_bearer_qos_update(qos_flow);
+
+                qos_flow->binding_existing = false;
+                qos_flow->binding_flags = 0;
 
                 pfcp_flags |= OGS_PFCP_MODIFY_CREATE;
 
                 ogs_list_add(&sess->qos_flow_to_modify_list,
                                 &qos_flow->to_modify_node);
             } else {
+                qos_flow->binding_existing = true;
+                qos_flow->binding_flags = 0;
+
                 pfcp_flags |= OGS_PFCP_MODIFY_NETWORK_REQUESTED;
 
-                if (ogs_list_count(&qos_flow->pf_to_add_list) > 0) {
-                    pfcp_flags |= OGS_PFCP_MODIFY_TFT_ADD;
+                if (pf_replaced == true) {
+                    qos_flow->binding_flags |= OGS_PFCP_MODIFY_TFT_REPLACE;
+                    smf_bearer_tft_update(qos_flow);
+                } else if (ogs_list_count(&qos_flow->pf_to_add_list) > 0) {
+                    qos_flow->binding_flags |= OGS_PFCP_MODIFY_TFT_ADD;
                     smf_bearer_tft_update(qos_flow);
                 }
                 if (qos_presence == true) {
-                    pfcp_flags |= OGS_PFCP_MODIFY_QOS_MODIFY;
+                    qos_flow->binding_flags |= OGS_PFCP_MODIFY_QOS_MODIFY;
                     smf_bearer_qos_update(qos_flow);
                 }
+
+                pfcp_flags |= qos_flow->binding_flags;
 
                 ogs_list_add(&sess->qos_flow_to_modify_list,
                                 &qos_flow->to_modify_node);
@@ -819,6 +889,15 @@ void smf_qos_flow_binding(smf_sess_t *sess)
         ogs_fatal("Invalid flags[%d]", (int)pfcp_flags);
         ogs_assert_if_reached();
     }
+
+    /*
+     * A new QoS flow together with changes to existing ones: keep the
+     * CREATE path (n4-handler) and let each existing flow's binding_flags
+     * select its own PFCP update and NAS operation.
+     */
+    if (pfcp_flags & OGS_PFCP_MODIFY_CREATE)
+        pfcp_flags &= ~(OGS_PFCP_MODIFY_TFT_ADD|OGS_PFCP_MODIFY_TFT_REPLACE|
+                        OGS_PFCP_MODIFY_QOS_MODIFY);
 
     if (ogs_list_count(&sess->qos_flow_to_modify_list)) {
         ogs_assert(OGS_OK ==

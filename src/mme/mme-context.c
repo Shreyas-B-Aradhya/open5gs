@@ -20,7 +20,6 @@
 #include "ogs-sctp.h"
 
 #include "mme-context.h"
-#include "mme-s10-handler.h"
 #include "mme-event.h"
 #include "mme-timer.h"
 #include "nas-path.h"
@@ -28,8 +27,7 @@
 #include "s1ap-handler.h"
 #include "mme-sm.h"
 #include "mme-gtp-path.h"
-
-#define MAX_CELL_PER_ENB            8
+#include "mme-dns.h"
 
 static mme_context_t self;
 static ogs_diam_config_t g_diam_conf;
@@ -40,7 +38,6 @@ int __esm_log_domain;
 
 static OGS_POOL(mme_sgsn_route_pool, mme_sgsn_route_t);
 static OGS_POOL(mme_sgsn_pool, mme_sgsn_t);
-static OGS_POOL(mme_s10_peer_pool, mme_s10_peer_t);
 static OGS_POOL(mme_sgw_pool, mme_sgw_t);
 static OGS_POOL(mme_pgw_pool, mme_pgw_t);
 static OGS_POOL(mme_vlr_pool, mme_vlr_t);
@@ -96,7 +93,6 @@ void mme_context_init(void)
     ogs_list_init(&self.s1ap_list6);
 
     ogs_list_init(&self.sgsn_list);
-    ogs_list_init(&self.s10_list);
     ogs_list_init(&self.sgw_list);
     ogs_list_init(&self.pgw_list);
     ogs_list_init(&self.enb_list);
@@ -107,7 +103,6 @@ void mme_context_init(void)
 
     ogs_pool_init(&mme_sgsn_route_pool, ogs_app()->pool.nf);
     ogs_pool_init(&mme_sgsn_pool, ogs_app()->pool.nf);
-    ogs_pool_init(&mme_s10_peer_pool, ogs_app()->pool.nf);
     ogs_pool_init(&mme_sgw_pool, ogs_app()->pool.nf);
     ogs_pool_init(&mme_pgw_pool, ogs_app()->pool.nf);
     ogs_pool_init(&mme_vlr_pool, ogs_app()->pool.nf);
@@ -165,7 +160,6 @@ void mme_context_final(void)
     mme_csmap_remove_all();
     mme_vlr_remove_all();
     mme_sgsn_remove_all();
-    mme_s10_peer_remove_all();
     mme_hssmap_remove_all();
     mme_emerg_remove_all();
 
@@ -196,7 +190,6 @@ void mme_context_final(void)
     ogs_pool_final(&mme_enb_pool);
 
     ogs_pool_final(&mme_sgsn_pool);
-    ogs_pool_final(&mme_s10_peer_pool);
     ogs_pool_final(&mme_sgsn_route_pool);
     ogs_pool_final(&mme_sgw_pool);
     ogs_pool_final(&mme_pgw_pool);
@@ -221,8 +214,24 @@ static int mme_context_prepare(void)
     self.diam_config->cnf_port = DIAMETER_PORT;
     self.diam_config->cnf_port_tls = DIAMETER_SECURE_PORT;
 
+    /* Set the default T3396 to 12 minutes */
+    self.time.t3396.value = 720;
     /* Set the default T3412 to 9 minutes for backward compatibility. */
     self.time.t3412.value = 540;
+
+    /* DNS-based SGW/PGW selection defaults (inactive until `mme.dns`
+     * is present in the configuration file) */
+    self.dns.enabled = false;
+    self.dns.timeout = 2;
+    self.dns.retries = 2;
+    self.dns.protocol = 0;      /* MME_DNS_PROTO_AUTO */
+    self.dns.cache_ttl = 60;
+    self.dns.guard_timeout = 3000;
+
+    self.eir.unknown_action     = OGS_EIR_ACTION_ALLOW;
+    self.eir.failure_action     = OGS_EIR_ACTION_ALLOW;
+    self.eir.missing_pei_action = OGS_EIR_ACTION_ALLOW;
+    self.eir.timeout            = 3;
 
     return OGS_OK;
 }
@@ -303,26 +312,47 @@ static int mme_context_validation(void)
                 ogs_app()->file);
         return OGS_ERROR;
     }
-    if (ogs_nas_gprs_timer_from_sec(&gprs_timer, self.time.t3402.value) !=
+    /* Zero omits optional NAS timer IEs; T3412 must be non-zero. */
+    if (self.time.t3402.value && /* Optional */
+        ogs_nas_gprs_timer_from_sec(&gprs_timer, self.time.t3402.value) !=
         OGS_OK) {
-        ogs_error("Not support GPRS Timer [%d]", (int)self.time.t3402.value);
+        ogs_error("Invalid mme.time.t3402.value `%lld` in '%s': "
+                "cannot encode as a NAS timer",
+                (long long)self.time.t3402.value, ogs_app()->file);
         return OGS_ERROR;
     }
-    if (!self.time.t3412.value) {
+    if (self.time.t3396.value && /* Optional */
+        ogs_nas_gprs_timer_3_from_sec(&gprs_timer, self.time.t3396.value) !=
+        OGS_OK) {
+        ogs_error("Invalid mme.time.t3396.value `%lld` in '%s': "
+                "cannot encode as a NAS timer",
+                (long long)self.time.t3396.value, ogs_app()->file);
+        return OGS_ERROR;
+    }
+    if (!self.time.t3412.value) { /* Mandatory */
         ogs_error("No mme.time.t3412.value in '%s'",
                 ogs_app()->file);
         return OGS_ERROR;
     }
     if (ogs_nas_gprs_timer_from_sec(&gprs_timer, self.time.t3412.value) !=
         OGS_OK) {
-        ogs_error("Not support GPRS Timer [%d]", (int)self.time.t3412.value);
+        ogs_error("Invalid mme.time.t3412.value `%lld` in '%s': "
+                "cannot encode as a NAS timer",
+                (long long)self.time.t3412.value, ogs_app()->file);
         return OGS_ERROR;
     }
-    if (ogs_nas_gprs_timer_from_sec(&gprs_timer, self.time.t3423.value) !=
+    if (self.time.t3423.value && /* Optional */
+        ogs_nas_gprs_timer_from_sec(&gprs_timer, self.time.t3423.value) !=
         OGS_OK) {
-        ogs_error("Not support GPRS Timer [%d]", (int)self.time.t3423.value);
+        ogs_error("Invalid mme.time.t3423.value `%lld` in '%s': "
+                "cannot encode as a NAS timer",
+                (long long)self.time.t3423.value, ogs_app()->file);
         return OGS_ERROR;
     }
+
+    if (self.eir.enabled && self.eir.timeout == 0)
+        ogs_warn("mme.eir.timeout is 0: an unresponsive EIR will never "
+                 "trigger failure_action");
 
     return OGS_OK;
 }
@@ -413,145 +443,6 @@ static int parse_rai(ogs_yaml_iter_t *parent_iter, ogs_nas_rai_t *rai)
     if (!lai_parsed || !rac_parsed)
         return OGS_ERROR;
     return OGS_OK;
-}
-
-/*
- * S10 peer MME list. S10 stays disabled unless at least one valid peer is
- * configured. One entry per peer MME, mapping its GUMMEI to an address:
- *
- *   mme:
- *     s10:
- *       - address: 127.0.0.12
- *         plmn_id:
- *           mcc: 999
- *           mnc: 70
- *         mme_gid: 2
- *         mme_code: 1
- *
- * `port` (default: GTPv2-C port) and `family` are optional.
- */
-static void mme_context_parse_s10(ogs_yaml_iter_t *s10_array)
-{
-    int rv;
-
-    do {
-        ogs_yaml_iter_t s10_iter;
-        ogs_sockaddr_t *addr = NULL;
-        int family = AF_UNSPEC;
-        int i, num = 0;
-        const char *hostname[OGS_MAX_NUM_OF_HOSTNAME];
-        uint16_t port = ogs_gtp_self()->gtpc_port;
-
-        const char *mcc = NULL, *mnc = NULL;
-        int mme_gid = -1, mme_code = -1;
-        ogs_plmn_id_t plmn_id;
-
-        if (ogs_yaml_iter_type(s10_array) == YAML_MAPPING_NODE) {
-            memcpy(&s10_iter, s10_array, sizeof(ogs_yaml_iter_t));
-        } else if (ogs_yaml_iter_type(s10_array) == YAML_SEQUENCE_NODE) {
-            if (!ogs_yaml_iter_next(s10_array))
-                break;
-            ogs_yaml_iter_recurse(s10_array, &s10_iter);
-        } else if (ogs_yaml_iter_type(s10_array) == YAML_SCALAR_NODE) {
-            break;
-        } else
-            ogs_assert_if_reached();
-
-        while (ogs_yaml_iter_next(&s10_iter)) {
-            const char *s10_key = ogs_yaml_iter_key(&s10_iter);
-            ogs_assert(s10_key);
-
-            if (!strcmp(s10_key, "family")) {
-                const char *v = ogs_yaml_iter_value(&s10_iter);
-                if (v) family = atoi(v);
-                if (family != AF_UNSPEC &&
-                    family != AF_INET && family != AF_INET6) {
-                    ogs_warn("Ignore family(%d): AF_UNSPEC(%d), "
-                            "AF_INET(%d), AF_INET6(%d) ",
-                            family, AF_UNSPEC, AF_INET, AF_INET6);
-                    family = AF_UNSPEC;
-                }
-            } else if (!strcmp(s10_key, "address")) {
-                ogs_yaml_iter_t hostname_iter;
-                ogs_yaml_iter_recurse(&s10_iter, &hostname_iter);
-                ogs_assert(ogs_yaml_iter_type(&hostname_iter) !=
-                        YAML_MAPPING_NODE);
-
-                do {
-                    if (ogs_yaml_iter_type(&hostname_iter) ==
-                            YAML_SEQUENCE_NODE) {
-                        if (!ogs_yaml_iter_next(&hostname_iter))
-                            break;
-                    }
-
-                    ogs_assert(num < OGS_MAX_NUM_OF_HOSTNAME);
-                    hostname[num++] = ogs_yaml_iter_value(&hostname_iter);
-                } while (ogs_yaml_iter_type(&hostname_iter) ==
-                        YAML_SEQUENCE_NODE);
-            } else if (!strcmp(s10_key, "port")) {
-                const char *v = ogs_yaml_iter_value(&s10_iter);
-                if (v) port = atoi(v);
-            } else if (!strcmp(s10_key, "plmn_id")) {
-                ogs_yaml_iter_t plmn_id_iter;
-                ogs_yaml_iter_recurse(&s10_iter, &plmn_id_iter);
-                ogs_assert(ogs_yaml_iter_type(&plmn_id_iter) ==
-                        YAML_MAPPING_NODE);
-
-                while (ogs_yaml_iter_next(&plmn_id_iter)) {
-                    const char *plmn_id_key = ogs_yaml_iter_key(&plmn_id_iter);
-                    ogs_assert(plmn_id_key);
-                    if (!strcmp(plmn_id_key, "mcc"))
-                        mcc = ogs_yaml_iter_value(&plmn_id_iter);
-                    else if (!strcmp(plmn_id_key, "mnc"))
-                        mnc = ogs_yaml_iter_value(&plmn_id_iter);
-                }
-            } else if (!strcmp(s10_key, "mme_gid")) {
-                const char *v = ogs_yaml_iter_value(&s10_iter);
-                if (v) mme_gid = atoi(v);
-            } else if (!strcmp(s10_key, "mme_code")) {
-                const char *v = ogs_yaml_iter_value(&s10_iter);
-                if (v) mme_code = atoi(v);
-            } else
-                ogs_warn("unknown key `%s`", s10_key);
-        }
-
-        if (!num || !mcc || !mnc ||
-            mme_gid < 0 || mme_gid > 0xffff ||
-            mme_code < 0 || mme_code > 0xff) {
-            ogs_error("Ignoring invalid mme.s10 entry: address, "
-                    "plmn_id{mcc,mnc}, mme_gid[0-65535] and "
-                    "mme_code[0-255] are all required");
-            continue;
-        }
-
-        ogs_plmn_id_build(&plmn_id, atoi(mcc), atoi(mnc), strlen(mnc));
-
-        if (mme_s10_peer_find_by_gummei(&plmn_id, mme_gid, mme_code)) {
-            ogs_error("Ignoring duplicate mme.s10 entry for "
-                    "GUMMEI[PLMN:%06x,GID:%d,CODE:%d]",
-                    ogs_plmn_id_hexdump(&plmn_id), mme_gid, mme_code);
-            continue;
-        }
-
-        addr = NULL;
-        for (i = 0; i < num; i++) {
-            rv = ogs_addaddrinfo(&addr, family, hostname[i], port, 0);
-            ogs_assert(rv == OGS_OK);
-        }
-
-        ogs_filter_ip_version(&addr,
-                ogs_global_conf()->parameter.no_ipv4,
-                ogs_global_conf()->parameter.no_ipv6,
-                ogs_global_conf()->parameter.prefer_ipv4);
-
-        if (addr == NULL) {
-            ogs_error("Ignoring mme.s10 entry: no usable address");
-            continue;
-        }
-
-        mme_s10_peer_add(addr, &plmn_id, mme_gid, mme_code);
-
-    } while (ogs_yaml_iter_type(s10_array) == YAML_SEQUENCE_NODE);
 }
 
 int mme_context_parse_config(void)
@@ -1561,18 +1452,6 @@ int mme_context_parse_config(void)
                         } else
                             ogs_warn("unknown key `%s`", gtpc_key);
                     }
-                } else if (!strcmp(mme_key, "s10")) {
-                    ogs_yaml_iter_t s10_array;
-                    ogs_yaml_iter_recurse(&mme_iter, &s10_array);
-                    mme_context_parse_s10(&s10_array);
-                } else if (!strcmp(mme_key, "s10_reanchor_apn")) {
-                    const char *v = ogs_yaml_iter_value(&mme_iter);
-                    if (v) {
-                        ogs_cpystrn(self.s10_reanchor_apn, v,
-                                sizeof(self.s10_reanchor_apn));
-                        ogs_info("S10: re-anchor APN(s) after relocation [%s]",
-                                self.s10_reanchor_apn);
-                    }
                 } else if (!strcmp(mme_key, "gummei")) {
                     ogs_yaml_iter_t gummei_array, gummei_iter;
                     ogs_yaml_iter_recurse(&mme_iter, &gummei_array);
@@ -2170,43 +2049,11 @@ int mme_context_parse_config(void)
                         ogs_yaml_iter_key(&network_name_iter);
                         ogs_assert(network_name_key);
                         if (!strcmp(network_name_key, "full")) {
-                            ogs_nas_network_name_t *network_full_name =
-                                &self.full_name;
-                            const char *c_network_name =
-                                ogs_yaml_iter_value(&network_name_iter);
-                            uint8_t size = strlen(c_network_name);
-                            uint8_t i;
-                            for (i = 0; i < size &&
-                                 (((i * 2) + 1) <
-                                  (OGS_NAS_MAX_NETWORK_NAME_LEN - 1));
-                                 i++) {
-                                /* Workaround to convert the ASCII to USC-2 */
-                                network_full_name->name[i * 2] = 0;
-                                network_full_name->name[i * 2 + 1] =
-                                    c_network_name[i];
-                            }
-                            network_full_name->length = size*2+1;
-                            network_full_name->coding_scheme = 1;
-                            network_full_name->ext = 1;
+                            ogs_nas_build_network_name(&self.full_name,
+                                ogs_yaml_iter_value(&network_name_iter));
                         } else if (!strcmp(network_name_key, "short")) {
-                            ogs_nas_network_name_t *network_short_name =
-                                &self.short_name;
-                            const char *c_network_name =
-                                ogs_yaml_iter_value(&network_name_iter);
-                            uint8_t size = strlen(c_network_name);
-                            uint8_t i;
-                            for (i = 0; i < size &&
-                                 (((i * 2) + 1) <
-                                  (OGS_NAS_MAX_NETWORK_NAME_LEN - 1));
-                                 i++) {
-                                /* Workaround to convert the ASCII to USC-2 */
-                                network_short_name->name[i * 2] = 0;
-                                network_short_name->name[i * 2 + 1] =
-                                    c_network_name[i];
-                            }
-                            network_short_name->length = size*2+1;
-                            network_short_name->coding_scheme = 1;
-                            network_short_name->ext = 1;
+                            ogs_nas_build_network_name(&self.short_name,
+                                ogs_yaml_iter_value(&network_name_iter));
                         } else
                             ogs_warn("unknown key `%s`", network_name_key);
                     }
@@ -2623,6 +2470,57 @@ int mme_context_parse_config(void)
                     }
                 } else if (!strcmp(mme_key, "mme_name")) {
                     self.mme_name = ogs_yaml_iter_value(&mme_iter);
+                } else if (!strcmp(mme_key, "eir")) {
+                    ogs_yaml_iter_t eir_iter;
+                    ogs_yaml_iter_recurse(&mme_iter, &eir_iter);
+
+                    while (ogs_yaml_iter_next(&eir_iter)) {
+                        const char *eir_key = ogs_yaml_iter_key(&eir_iter);
+                        ogs_assert(eir_key);
+                        if (!strcmp(eir_key, "enabled")) {
+                            self.eir.enabled =
+                                ogs_yaml_iter_bool(&eir_iter);
+                        } else if (!strcmp(eir_key, "allowed_states")) {
+                            ogs_yaml_iter_t states;
+                            self.eir.allowed_states_present = true;
+                            self.eir.allow_whitelist = false;
+                            self.eir.allow_greylist = false;
+                            self.eir.allow_blacklist = false;
+                            ogs_yaml_iter_recurse(&eir_iter, &states);
+                            do {
+                                const char *value;
+                                if (ogs_yaml_iter_type(&states) == YAML_SEQUENCE_NODE &&
+                                        !ogs_yaml_iter_next(&states)) break;
+                                value = ogs_yaml_iter_value(&states);
+                                if (value) {
+                                    if (!strcmp(value, "WHITELIST")) self.eir.allow_whitelist = true;
+                                    else if (!strcmp(value, "GREYLIST")) self.eir.allow_greylist = true;
+                                    else if (!strcmp(value, "BLACKLIST")) self.eir.allow_blacklist = true;
+                                    else ogs_warn("Invalid EIR allowed_states value [%s]", value);
+                                }
+                            } while (ogs_yaml_iter_type(&states) == YAML_SEQUENCE_NODE);
+                        } else if (!strcmp(eir_key, "host")) {
+                            self.eir.host = ogs_yaml_iter_value(&eir_iter);
+                        } else if (!strcmp(eir_key, "realm")) {
+                            self.eir.realm = ogs_yaml_iter_value(&eir_iter);
+                        } else if (!strcmp(eir_key, "timeout")) {
+                            const char *v = ogs_yaml_iter_value(&eir_iter);
+                            if (v) self.eir.timeout = atoi(v);
+                        } else if (!strcmp(eir_key, "unknown_action")) {
+                            rv = ogs_app_parse_eir_action(&eir_iter,
+                                    eir_key, &self.eir.unknown_action);
+                            if (rv != OGS_OK) return rv;
+                        } else if (!strcmp(eir_key, "failure_action")) {
+                            rv = ogs_app_parse_eir_action(&eir_iter,
+                                    eir_key, &self.eir.failure_action);
+                            if (rv != OGS_OK) return rv;
+                        } else if (!strcmp(eir_key, "missing_pei_action")) {
+                            rv = ogs_app_parse_eir_action(&eir_iter,
+                                    eir_key, &self.eir.missing_pei_action);
+                            if (rv != OGS_OK) return rv;
+                        } else
+                            ogs_warn("unknown key `%s`", eir_key);
+                    }
                 } else if (!strcmp(mme_key, "time")) {
                     ogs_yaml_iter_t time_iter;
                     ogs_yaml_iter_recurse(&mme_iter, &time_iter);
@@ -2630,53 +2528,25 @@ int mme_context_parse_config(void)
                         const char *time_key = ogs_yaml_iter_key(&time_iter);
                         ogs_assert(time_key);
                         if (!strcmp(time_key, "t3402")) {
-                            ogs_yaml_iter_t t3402_iter;
-                            ogs_yaml_iter_recurse(&time_iter, &t3402_iter);
-
-                            while (ogs_yaml_iter_next(&t3402_iter)) {
-                                const char *t3402_key =
-                                    ogs_yaml_iter_key(&t3402_iter);
-                                ogs_assert(t3402_key);
-
-                                if (!strcmp(t3402_key, "value")) {
-                                    const char *v = ogs_yaml_iter_value(&t3402_iter);
-                                    if (v)
-                                        self.time.t3402.value = atoll(v);
-                                } else
-                                    ogs_warn("unknown key `%s`", t3402_key);
-                            }
+                            rv = ogs_app_parse_timer_seconds("mme",
+                                    &time_iter, &self.time.t3402.value);
+                            if (rv != OGS_OK)
+                                return rv;
+                        } else if (!strcmp(time_key, "t3396")) {
+                            rv = ogs_app_parse_timer_seconds("mme",
+                                    &time_iter, &self.time.t3396.value);
+                            if (rv != OGS_OK)
+                                return rv;
                         } else if (!strcmp(time_key, "t3412")) {
-                            ogs_yaml_iter_t t3412_iter;
-                            ogs_yaml_iter_recurse(&time_iter, &t3412_iter);
-
-                            while (ogs_yaml_iter_next(&t3412_iter)) {
-                                const char *t3412_key =
-                                    ogs_yaml_iter_key(&t3412_iter);
-                                ogs_assert(t3412_key);
-
-                                if (!strcmp(t3412_key, "value")) {
-                                    const char *v = ogs_yaml_iter_value(&t3412_iter);
-                                    if (v)
-                                        self.time.t3412.value = atoll(v);
-                                } else
-                                    ogs_warn("unknown key `%s`", t3412_key);
-                            }
+                            rv = ogs_app_parse_timer_seconds("mme",
+                                    &time_iter, &self.time.t3412.value);
+                            if (rv != OGS_OK)
+                                return rv;
                         } else if (!strcmp(time_key, "t3423")) {
-                            ogs_yaml_iter_t t3423_iter;
-                            ogs_yaml_iter_recurse(&time_iter, &t3423_iter);
-
-                            while (ogs_yaml_iter_next(&t3423_iter)) {
-                                const char *t3423_key =
-                                    ogs_yaml_iter_key(&t3423_iter);
-                                ogs_assert(t3423_key);
-
-                                if (!strcmp(t3423_key, "value")) {
-                                    const char *v = ogs_yaml_iter_value(&t3423_iter);
-                                    if (v)
-                                        self.time.t3423.value = atoll(v);
-                                } else
-                                    ogs_warn("unknown key `%s`", t3423_key);
-                            }
+                            rv = ogs_app_parse_timer_seconds("mme",
+                                    &time_iter, &self.time.t3423.value);
+                            if (rv != OGS_OK)
+                                return rv;
                         } else if (!strcmp(time_key, "t3512")) {
                             /* handle config in amf */
                         } else if (!strcmp(time_key, "nf_instance")) {
@@ -2692,62 +2562,106 @@ int mme_context_parse_config(void)
                     }
                 } else if (!strcmp(mme_key, "metrics")) {
                     /* handle config in metrics library */
-                } else if (!strcmp(mme_key, "eir")) {
-                    ogs_yaml_iter_t eir_iter;
-                    ogs_yaml_iter_recurse(&mme_iter, &eir_iter);
-
-                    while (ogs_yaml_iter_next(&eir_iter)) {
-                        const char *eir_key = ogs_yaml_iter_key(&eir_iter);
-                        ogs_assert(eir_key);
-                        if (!strcmp(eir_key, "enabled")) {
-                            ogs_nas_eir_t *eir = &self.eir;
-                            const char *c_eir_enabled = ogs_yaml_iter_value(&eir_iter);
-
-                            if (!strcmp("True", c_eir_enabled) || 
-                                !strcmp("true", c_eir_enabled)) {
-                                ogs_info("EIR functionality has been enabled");
-                                eir->enabled = true;
-                            }
-                            else {
-                                eir->enabled = false;
-                            }
-                        } if (!strcmp(eir_key, "allowed_states")) {
-                            ogs_yaml_iter_t allowed_states_iter;
-                            ogs_yaml_iter_recurse(&eir_iter,
-                                    &allowed_states_iter);
-                            ogs_assert(ogs_yaml_iter_type(
-                                        &allowed_states_iter) !=
-                                YAML_MAPPING_NODE);
-
+                } else if (!strcmp(mme_key, "dns")) {
+#ifndef MME_HAVE_CARES
+                    ogs_error("`mme.dns` is configured, but this MME was "
+                            "built without c-ares support");
+                    return OGS_ERROR;
+#else
+                    ogs_yaml_iter_t dns_iter;
+                    ogs_yaml_iter_recurse(&mme_iter, &dns_iter);
+                    self.dns.enabled = true;
+                    while (ogs_yaml_iter_next(&dns_iter)) {
+                        const char *dns_key = ogs_yaml_iter_key(&dns_iter);
+                        ogs_assert(dns_key);
+                        if (!strcmp(dns_key, "server")) {
+                            ogs_yaml_iter_t server_array, server_iter;
+                            ogs_yaml_iter_recurse(&dns_iter, &server_array);
                             do {
-                                const char *allowed_states_value = NULL;
+                                const char *address = NULL;
+                                uint16_t port = 53;
 
-                                if (ogs_yaml_iter_type(&allowed_states_iter) ==
+                                if (ogs_yaml_iter_type(&server_array) ==
+                                        YAML_MAPPING_NODE) {
+                                    memcpy(&server_iter, &server_array,
+                                            sizeof(ogs_yaml_iter_t));
+                                } else if (ogs_yaml_iter_type(&server_array) ==
                                         YAML_SEQUENCE_NODE) {
-                                    if (!ogs_yaml_iter_next(
-                                                &allowed_states_iter))
+                                    if (!ogs_yaml_iter_next(&server_array))
                                         break;
+                                    ogs_yaml_iter_recurse(
+                                            &server_array, &server_iter);
+                                } else if (ogs_yaml_iter_type(&server_array) ==
+                                        YAML_SCALAR_NODE) {
+                                    break;
+                                } else
+                                    ogs_assert_if_reached();
+
+                                while (ogs_yaml_iter_next(&server_iter)) {
+                                    const char *server_key =
+                                        ogs_yaml_iter_key(&server_iter);
+                                    ogs_assert(server_key);
+                                    if (!strcmp(server_key, "address")) {
+                                        address =
+                                            ogs_yaml_iter_value(&server_iter);
+                                    } else if (!strcmp(server_key, "port")) {
+                                        const char *v =
+                                            ogs_yaml_iter_value(&server_iter);
+                                        if (v) port = atoi(v);
+                                    } else
+                                        ogs_warn("unknown key `%s`",
+                                                server_key);
                                 }
 
-                                allowed_states_value = ogs_yaml_iter_value(&allowed_states_iter);
-                                if (allowed_states_value) {
-                                    if (strcmp(allowed_states_value, "WHITELIST") == 0) {
-                                        self.eir.allow_whitelist = true;
-                                    } else if (strcmp(allowed_states_value, "GREYLIST") == 0) {
-                                        self.eir.allow_greylist = true;
-                                    } else if (strcmp(allowed_states_value, "BLACKLIST") == 0) {
-                                        self.eir.allow_blacklist = true;
-                                    } else {
-                                        ogs_warn("'%s' is not a valid eir allowed_states value. "
-                                                 "Valid values include: WHITELIST, GREYLIST, BLACKLIST",
-                                                 allowed_states_value);
-                                    } 
+                                if (address &&
+                                    self.dns.num_of_server <
+                                        MME_DNS_MAX_SERVER) {
+                                    self.dns.server[
+                                        self.dns.num_of_server].address =
+                                            address;
+                                    self.dns.server[
+                                        self.dns.num_of_server].port = port;
+                                    self.dns.num_of_server++;
                                 }
-                            } while (
-                                ogs_yaml_iter_type(&allowed_states_iter) ==
+                            } while (ogs_yaml_iter_type(&server_array) ==
                                     YAML_SEQUENCE_NODE);
-                        }
-					}
+                        } else if (!strcmp(dns_key, "timeout")) {
+                            const char *v = ogs_yaml_iter_value(&dns_iter);
+                            if (v) self.dns.timeout = atoi(v);
+                        } else if (!strcmp(dns_key, "retries")) {
+                            const char *v = ogs_yaml_iter_value(&dns_iter);
+                            if (v) self.dns.retries = atoi(v);
+                        } else if (!strcmp(dns_key, "cache_ttl")) {
+                            const char *v = ogs_yaml_iter_value(&dns_iter);
+                            if (v) self.dns.cache_ttl = atoi(v);
+                        } else if (!strcmp(dns_key, "guard_timeout")) {
+                            const char *v = ogs_yaml_iter_value(&dns_iter);
+                            if (v) self.dns.guard_timeout = atoi(v);
+                        } else if (!strcmp(dns_key, "protocol")) {
+                            const char *v = ogs_yaml_iter_value(&dns_iter);
+                            if (v) {
+                                if (!strcmp(v, "auto"))
+                                    self.dns.protocol = 0;
+                                else if (!strcmp(v, "s5"))
+                                    self.dns.protocol = 1;
+                                else if (!strcmp(v, "s8"))
+                                    self.dns.protocol = 2;
+                                else {
+                                    ogs_error("unknown mme.dns.protocol "
+                                            "`%s` (auto|s5|s8)", v);
+                                    return OGS_ERROR;
+                                }
+                            }
+                        } else
+                            ogs_warn("unknown key `%s`", dns_key);
+                    }
+
+                    if (self.dns.num_of_server == 0) {
+                        ogs_error("`mme.dns` is configured "
+                                "without any `server`");
+                        return OGS_ERROR;
+                    }
+#endif /* MME_HAVE_CARES */
                 } else if (!strcmp(mme_key, "emergency")) {
                     ogs_yaml_iter_t emerg_iter;
                     ogs_yaml_iter_recurse(&mme_iter, &emerg_iter);
@@ -2913,119 +2827,6 @@ mme_sgsn_t *mme_sgsn_find_by_addr(const ogs_sockaddr_t *addr)
     }
 
     return sgsn;
-}
-
-mme_s10_peer_t *mme_s10_peer_add(ogs_sockaddr_t *addr,
-        const ogs_plmn_id_t *plmn_id, uint16_t mme_gid, uint8_t mme_code)
-{
-    char buf[OGS_ADDRSTRLEN];
-    mme_s10_peer_t *peer = NULL;
-
-    ogs_assert(addr);
-    ogs_assert(plmn_id);
-
-    ogs_pool_alloc(&mme_s10_peer_pool, &peer);
-    ogs_assert(peer);
-    memset(peer, 0, sizeof *peer);
-
-    peer->gnode.sa_list = addr;
-
-    ogs_list_init(&peer->gnode.local_list);
-    ogs_list_init(&peer->gnode.remote_list);
-
-    memcpy(&peer->plmn_id, plmn_id, sizeof(peer->plmn_id));
-    peer->mme_gid = mme_gid;
-    peer->mme_code = mme_code;
-
-    ogs_list_add(&self.s10_list, peer);
-
-    ogs_info("S10 peer MME added: GUMMEI[PLMN:%06x,GID:%d,CODE:%d] "
-            "address[%s]", ogs_plmn_id_hexdump(plmn_id), mme_gid, mme_code,
-            OGS_ADDR(addr, buf));
-
-    return peer;
-}
-
-void mme_s10_peer_remove(mme_s10_peer_t *peer)
-{
-    ogs_assert(peer);
-
-    ogs_list_remove(&self.s10_list, peer);
-
-    ogs_gtp_xact_delete_all(&peer->gnode);
-    ogs_freeaddrinfo(peer->gnode.sa_list);
-
-    ogs_pool_free(&mme_s10_peer_pool, peer);
-}
-
-void mme_s10_peer_remove_all(void)
-{
-    mme_s10_peer_t *peer = NULL, *next_peer = NULL;
-
-    ogs_list_for_each_safe(&self.s10_list, next_peer, peer)
-        mme_s10_peer_remove(peer);
-}
-
-mme_s10_peer_t *mme_s10_peer_find_by_addr(const ogs_sockaddr_t *addr)
-{
-    mme_s10_peer_t *peer = NULL;
-
-    ogs_assert(addr);
-
-    ogs_list_for_each(&self.s10_list, peer) {
-        if (ogs_sockaddr_is_equal(&peer->gnode.addr, addr) == true)
-            break;
-    }
-
-    return peer;
-}
-
-mme_s10_peer_t *mme_s10_peer_find_by_gummei(
-        const ogs_plmn_id_t *plmn_id, uint16_t mme_gid, uint8_t mme_code)
-{
-    mme_s10_peer_t *peer = NULL;
-
-    ogs_assert(plmn_id);
-
-    ogs_list_for_each(&self.s10_list, peer) {
-        if (memcmp(&peer->plmn_id, plmn_id, sizeof(peer->plmn_id)) == 0 &&
-            peer->mme_gid == mme_gid && peer->mme_code == mme_code)
-            break;
-    }
-
-    return peer;
-}
-
-bool mme_s10_is_enabled(void)
-{
-    return !ogs_list_empty(&self.s10_list);
-}
-
-/* True if the GUMMEI is one this MME serves itself (mme.gummei) */
-bool mme_gummei_is_served(
-        const ogs_plmn_id_t *plmn_id, uint16_t mme_gid, uint8_t mme_code)
-{
-    int i, j, k, l;
-
-    ogs_assert(plmn_id);
-
-    for (i = 0; i < self.num_of_served_gummei; i++) {
-        served_gummei_t *g = &self.served_gummei[i];
-
-        for (j = 0; j < g->num_of_plmn_id; j++) {
-            if (memcmp(&g->plmn_id[j], plmn_id, sizeof(*plmn_id)) != 0)
-                continue;
-            for (k = 0; k < g->num_of_mme_gid; k++) {
-                if (g->mme_gid[k] != mme_gid)
-                    continue;
-                for (l = 0; l < g->num_of_mme_code; l++)
-                    if (g->mme_code[l] == mme_code)
-                        return true;
-            }
-        }
-    }
-
-    return false;
 }
 
 /* Find SGSN holding route provided in params. Return SGSN configured as default
@@ -3413,6 +3214,82 @@ mme_hssmap_t *mme_hssmap_find_by_imsi_bcd(const char *imsi_bcd)
     return NULL;
 }
 
+void mme_ue_set_hss_identity(mme_ue_t *mme_ue,
+        const uint8_t *host, size_t host_len,
+        const uint8_t *realm, size_t realm_len)
+{
+    char *new_host = NULL, *new_realm = NULL;
+    bool same_host, same_realm;
+
+    ogs_assert(mme_ue);
+
+    if (!host || !host_len || !realm || !realm_len) {
+        ogs_warn("[%s] Cannot set incomplete HSS identity "
+                "[host:%s/%zu realm:%s/%zu]",
+                mme_ue->imsi_bcd,
+                host ? "present" : "missing", host_len,
+                realm ? "present" : "missing", realm_len);
+        return;
+    }
+
+    same_host = mme_ue->hss_host &&
+        strlen(mme_ue->hss_host) == host_len &&
+        memcmp(mme_ue->hss_host, host, host_len) == 0;
+    same_realm = mme_ue->hss_realm &&
+        strlen(mme_ue->hss_realm) == realm_len &&
+        memcmp(mme_ue->hss_realm, realm, realm_len) == 0;
+
+    if (same_host && same_realm)
+        return;
+
+    /* Diameter AVPs are OctetStrings and not NUL-terminated. Allocate the
+     * new pair before releasing the old pair so host/realm are replaced
+     * together in the MME event thread. */
+    new_host = ogs_strndup((const char *)host, host_len);
+    ogs_assert(new_host);
+    new_realm = ogs_strndup((const char *)realm, realm_len);
+    ogs_assert(new_realm);
+
+    if (mme_ue->hss_host || mme_ue->hss_realm) {
+        ogs_info("[%s] HSS identity changed [%s/%s] -> [%.*s/%.*s]",
+                mme_ue->imsi_bcd,
+                mme_ue->hss_host ? mme_ue->hss_host : "-",
+                mme_ue->hss_realm ? mme_ue->hss_realm : "-",
+                (int)host_len, (const char *)host,
+                (int)realm_len, (const char *)realm);
+    }
+
+    if (mme_ue->hss_host)
+        ogs_free(mme_ue->hss_host);
+    if (mme_ue->hss_realm)
+        ogs_free(mme_ue->hss_realm);
+
+    mme_ue->hss_host = new_host;
+    mme_ue->hss_realm = new_realm;
+}
+
+void mme_ue_clear_hss_identity(mme_ue_t *mme_ue)
+{
+    ogs_assert(mme_ue);
+
+    if (!mme_ue->hss_host && !mme_ue->hss_realm)
+        return;
+
+    ogs_debug("[%s] Forget HSS identity [%s/%s]",
+            mme_ue->imsi_bcd,
+            mme_ue->hss_host ? mme_ue->hss_host : "-",
+            mme_ue->hss_realm ? mme_ue->hss_realm : "-");
+
+    if (mme_ue->hss_host) {
+        ogs_free(mme_ue->hss_host);
+        mme_ue->hss_host = NULL;
+    }
+    if (mme_ue->hss_realm) {
+        ogs_free(mme_ue->hss_realm);
+        mme_ue->hss_realm = NULL;
+    }
+}
+
 mme_enb_t *mme_enb_add(ogs_sock_t *sock, ogs_sockaddr_t *addr)
 {
     mme_enb_t *enb = NULL;
@@ -3460,6 +3337,17 @@ mme_enb_t *mme_enb_add(ogs_sock_t *sock, ogs_sockaddr_t *addr)
     return enb;
 }
 
+void mme_enb_mark_setup_complete(mme_enb_t *enb)
+{
+    ogs_assert(enb);
+
+    if (enb->setup_complete)
+        return;
+
+    enb->setup_complete = true;
+    self.num_of_setup_enb++;
+}
+
 int mme_enb_remove(mme_enb_t *enb)
 {
     mme_event_t e;
@@ -3467,6 +3355,8 @@ int mme_enb_remove(mme_enb_t *enb)
     ogs_assert(enb);
     ogs_assert(enb->sctp.sock);
 
+    if (enb->setup_complete)
+        self.num_of_setup_enb--;
     ogs_list_remove(&self.enb_list, enb);
 
     memset(&e, 0, sizeof(e));
@@ -3475,8 +3365,16 @@ int mme_enb_remove(mme_enb_t *enb)
 
     ogs_hash_set(self.enb_addr_hash,
             enb->sctp.addr, sizeof(ogs_sockaddr_t), NULL);
+
+    /*
+     * S1 Setup on a new SCTP association may have already replaced this ID
+     * while shutdown of the old association was still pending. Removing
+     * the old context must not erase the replacement's ID mapping. A false
+     * result only skips unindexing; the old context is still torn down.
+     */
     if (enb->enb_id_presence == true)
-        ogs_hash_set(self.enb_id_hash, &enb->enb_id, sizeof(enb->enb_id), NULL);
+        ogs_hash_unset_if_owner(self.enb_id_hash,
+                &enb->enb_id, sizeof(enb->enb_id), enb);
 
     /*
      * CHECK:
@@ -3523,10 +3421,22 @@ int mme_enb_set_enb_id(mme_enb_t *enb, uint32_t enb_id)
 {
     ogs_assert(enb);
 
+    /*
+     * Remove our previous ID before changing its key bytes, but leave it
+     * alone if another association has already taken over that mapping.
+     */
     if (enb->enb_id_presence == true)
-        ogs_hash_set(self.enb_id_hash, &enb->enb_id, sizeof(enb->enb_id), NULL);
+        ogs_hash_unset_if_owner(self.enb_id_hash,
+                &enb->enb_id, sizeof(enb->enb_id), enb);
 
     enb->enb_id = enb_id;
+
+    /*
+     * A reconnect can register the same eNB-ID before the old association's
+     * shutdown event is handled: the last registration wins. The hash keeps
+     * its own copy of the key, so freeing or reusing the old context does not
+     * break lookups (including handover target lookup).
+     */
     ogs_hash_set(self.enb_id_hash, &enb->enb_id, sizeof(enb->enb_id), enb);
 
     enb->enb_id_presence = true;
@@ -3633,6 +3543,7 @@ void enb_ue_switch_to_enb(enb_ue_t *enb_ue, mme_enb_t *new_enb)
     ogs_assert(new_enb);
 
     enb = mme_enb_find_by_id(enb_ue->enb_id);
+    ogs_assert(enb);
 
     /* Remove from the old enb */
     ogs_list_remove(&enb->enb_ue_list, enb_ue);
@@ -3642,6 +3553,53 @@ void enb_ue_switch_to_enb(enb_ue_t *enb_ue, mme_enb_t *new_enb)
 
     /* Switch to enb */
     enb_ue->enb_id = new_enb->id;
+
+    /*
+     * Re-bind the SCTP output stream to the target eNB if needed.
+     *
+     * enb_ue->enb_ostream_id was allocated in enb_ue_add() in the range
+     * [1, max_num_of_ostreams-1] negotiated with the SOURCE eNB. eNBs
+     * from different vendors can negotiate a different number of SCTP
+     * streams; when the target eNB negotiated fewer streams, the
+     * carried-over stream id is out of range on the new association and
+     * ogs_sctp_senddata() fails with EINVAL(22), so e.g. the
+     * PathSwitchRequestAcknowledge is lost silently and the eNB reports
+     * ho-failure-in-target-EPC-eNB-or-target-system.
+     *
+     * The stream id is re-allocated from the target eNB's range only
+     * when it is out of range, so a handover between eNBs that
+     * negotiated the same stream count is not affected.
+     */
+    if (new_enb->max_num_of_ostreams < 2) {
+        /*
+         * The target eNB negotiated a single SCTP stream: there is no
+         * UE-associated stream available (stream 0 is reserved for the
+         * sole use of non-UE-associated signalling, 3GPP TS 36.412
+         * clause 7, and enb_ue_add() rejects such an eNB as well).
+         * Keep the current stream id unchanged; UE-associated
+         * signalling toward this eNB will fail to be delivered, as
+         * before this change.
+         */
+        ogs_error("Target eNB has no UE-associated SCTP stream "
+                "[MAX:%d]; UE-associated signalling cannot be delivered",
+                new_enb->max_num_of_ostreams);
+        return;
+    }
+
+    if (enb_ue->enb_ostream_id >= new_enb->max_num_of_ostreams) {
+        uint16_t old_ostream_id = enb_ue->enb_ostream_id;
+
+        enb_ue->enb_ostream_id =
+            OGS_NEXT_ID(new_enb->ostream_id, 1,
+                    new_enb->max_num_of_ostreams-1);
+
+        ogs_warn("SCTP output stream re-bound to the target eNB "
+                "[OLD:%d NEW:%d MAX:%d] "
+                "ENB_UE_S1AP_ID[%d] MME_UE_S1AP_ID[%d]",
+                old_ostream_id, enb_ue->enb_ostream_id,
+                new_enb->max_num_of_ostreams,
+                enb_ue->enb_ue_s1ap_id, enb_ue->mme_ue_s1ap_id);
+    }
 }
 
 enb_ue_t *enb_ue_find_by_enb_ue_s1ap_id(
@@ -3805,6 +3763,28 @@ void mme_ue_new_guti(mme_ue_t *mme_ue)
     mme_ue->next.guti.m_tmsi = *(mme_ue->next.m_tmsi);
 }
 
+void mme_ue_publish_next_guti(mme_ue_t *mme_ue)
+{
+    ogs_assert(MME_NEXT_GUTI_IS_AVAILABLE(mme_ue));
+
+    if (ogs_hash_get(self.guti_ue_hash,
+            &mme_ue->next.guti, sizeof(mme_ue->next.guti)) == mme_ue)
+        return;
+
+    ogs_hash_set(self.guti_ue_hash,
+            &mme_ue->next.guti, sizeof(mme_ue->next.guti), mme_ue);
+    ogs_info("[%s] Pending GUTI[G:%d,C:%d,M_TMSI:0x%x]",
+            mme_ue->imsi_bcd, mme_ue->next.guti.mme_gid,
+            mme_ue->next.guti.mme_code, mme_ue->next.guti.m_tmsi);
+}
+
+void mme_ue_unpublish_next_guti(mme_ue_t *mme_ue)
+{
+    if (MME_NEXT_GUTI_IS_AVAILABLE(mme_ue))
+        ogs_hash_unset_if_owner(self.guti_ue_hash,
+                &mme_ue->next.guti, sizeof(mme_ue->next.guti), mme_ue);
+}
+
 void mme_ue_confirm_guti(mme_ue_t *mme_ue)
 {
     ogs_assert(MME_NEXT_GUTI_IS_AVAILABLE(mme_ue));
@@ -3812,8 +3792,8 @@ void mme_ue_confirm_guti(mme_ue_t *mme_ue)
     if (MME_CURRENT_GUTI_IS_AVAILABLE(mme_ue)) {
         /* MME has a VALID GUTI
          * As such, we need to remove previous GUTI in hash table */
-        ogs_hash_set(self.guti_ue_hash,
-                &mme_ue->current.guti, sizeof(ogs_nas_eps_guti_t), NULL);
+        ogs_hash_unset_if_owner(self.guti_ue_hash,
+                &mme_ue->current.guti, sizeof(ogs_nas_eps_guti_t), mme_ue);
         ogs_assert(mme_m_tmsi_free(mme_ue->current.m_tmsi) == OGS_OK);
     }
 
@@ -3939,22 +3919,6 @@ mme_ue_t *mme_ue_add(enb_ue_t *enb_ue)
     }
 
     /* Add All Timers */
-    mme_ue->s10.guard = ogs_timer_add(
-            ogs_app()->timer_mgr, mme_timer_s10_guard_expire,
-            OGS_UINT_TO_POINTER(mme_ue->id));
-    if (!mme_ue->s10.guard) {
-        ogs_error("ogs_timer_add() failed");
-        ogs_pool_id_free(&mme_ue_pool, mme_ue);
-        return NULL;
-    }
-    mme_ue->s10.fwd = ogs_timer_add(
-            ogs_app()->timer_mgr, mme_timer_s10_fwd_expire,
-            OGS_UINT_TO_POINTER(mme_ue->id));
-    if (!mme_ue->s10.fwd) {
-        ogs_error("ogs_timer_add() failed");
-        ogs_pool_id_free(&mme_ue_pool, mme_ue);
-        return NULL;
-    }
     mme_ue->t3413.timer = ogs_timer_add(
             ogs_app()->timer_mgr, mme_timer_t3413_expire,
             OGS_UINT_TO_POINTER(mme_ue->id));
@@ -4070,13 +4034,16 @@ mme_ue_t *mme_ue_add(enb_ue_t *enb_ue)
 
     /* Initialization */
     mme_ue->nas_eps.mme.ksi = OGS_NAS_KSI_NO_KEY_IS_AVAILABLE;
+    mme_ue->nas_eps.ue.ksi = OGS_NAS_KSI_NO_KEY_IS_AVAILABLE;
 
     mme_ue_fsm_init(mme_ue);
 
     ogs_list_add(&self.mme_ue_list, mme_ue);
 
+    ogs_info("[EBI-TRACK] UE-CREATED ue_id[%d] bitmap[0x%04x]",
+            mme_ue->id, mme_ue->ebi_bitmap);
     ogs_info("[Added] Number of MME-UEs is now %d",
-            ogs_list_count(&self.mme_ue_list));
+            ogs_pool_size(&mme_ue_pool) - ogs_pool_avail(&mme_ue_pool));
 
     return mme_ue;
 }
@@ -4099,16 +4066,17 @@ void mme_ue_remove(mme_ue_t *mme_ue)
     if (sgw_ue) sgw_ue_remove(sgw_ue);
 
     if (mme_ue->imsi_len != 0)
-        ogs_hash_set(mme_self()->imsi_ue_hash,
-                mme_ue->imsi, mme_ue->imsi_len, NULL);
+        ogs_hash_unset_if_owner(mme_self()->imsi_ue_hash,
+                mme_ue->imsi, mme_ue->imsi_len, mme_ue);
 
     if (MME_CURRENT_GUTI_IS_AVAILABLE(mme_ue)) {
-        ogs_hash_set(self.guti_ue_hash,
-                &mme_ue->current.guti, sizeof(ogs_nas_eps_guti_t), NULL);
+        ogs_hash_unset_if_owner(self.guti_ue_hash,
+                &mme_ue->current.guti, sizeof(ogs_nas_eps_guti_t), mme_ue);
         ogs_assert(mme_m_tmsi_free(mme_ue->current.m_tmsi) == OGS_OK);
     }
 
     if (MME_NEXT_GUTI_IS_AVAILABLE(mme_ue)) {
+        mme_ue_unpublish_next_guti(mme_ue);
         ogs_assert(mme_m_tmsi_free(mme_ue->next.m_tmsi) == OGS_OK);
     }
 
@@ -4123,15 +4091,13 @@ void mme_ue_remove(mme_ue_t *mme_ue)
 
     /* Clear Transparent Container */
     OGS_ASN_CLEAR_DATA(&mme_ue->container);
-    OGS_ASN_CLEAR_DATA(&mme_ue->s10.container);
+
+    /* Clear learned HSS identity */
+    mme_ue_clear_hss_identity(mme_ue);
 
     /* Delete All Timers */
     CLEAR_MME_UE_ALL_TIMERS(mme_ue);
     ogs_timer_delete(mme_ue->t3413.timer);
-    if (mme_ue->s10.guard)
-        ogs_timer_delete(mme_ue->s10.guard);
-    if (mme_ue->s10.fwd)
-        ogs_timer_delete(mme_ue->s10.fwd);
     ogs_timer_delete(mme_ue->t3422.timer);
     ogs_timer_delete(mme_ue->t3450.timer);
     ogs_timer_delete(mme_ue->t3460.timer);
@@ -4145,12 +4111,14 @@ void mme_ue_remove(mme_ue_t *mme_ue)
     mme_sess_remove_all(mme_ue);
     mme_session_remove_all(mme_ue);
 
+    ogs_info("[EBI-TRACK] UE-REMOVED ue_id[%d] IMSI[%s] bitmap[0x%04x]",
+            mme_ue->id, mme_ue->imsi_bcd, mme_ue->ebi_bitmap);
+
     ogs_pool_free(&mme_s11_teid_pool, mme_ue->mme_s11_teid_node);
     ogs_pool_free(&mme_gn_teid_pool, mme_ue->gn.mme_gn_teid_node);
     ogs_pool_id_free(&mme_ue_pool, mme_ue);
-
     ogs_info("[Removed] Number of MME-UEs is now %d",
-            ogs_list_count(&self.mme_ue_list));
+            ogs_pool_size(&mme_ue_pool) - ogs_pool_avail(&mme_ue_pool));
 }
 
 void mme_ue_remove_all(void)
@@ -4212,12 +4180,36 @@ mme_ue_t *mme_ue_find_by_imsi(const uint8_t *imsi, int imsi_len)
     return (mme_ue_t *)ogs_hash_get(self.imsi_ue_hash, imsi, imsi_len);
 }
 
-mme_ue_t *mme_ue_find_by_guti(const ogs_nas_eps_guti_t *guti)
+static mme_ue_t *find_ue_by_guti(
+        const ogs_nas_eps_guti_t *guti, bool allow_pending, mme_ue_match_e *match)
 {
+    mme_ue_t *mme_ue = NULL;
+
     ogs_assert(guti);
 
-    return (mme_ue_t *)ogs_hash_get(
-            self.guti_ue_hash, guti, sizeof(ogs_nas_eps_guti_t));
+    mme_ue = ogs_hash_get(self.guti_ue_hash, guti, sizeof(*guti));
+    if (!mme_ue)
+        return NULL;
+
+    if (MME_CURRENT_GUTI_IS_AVAILABLE(mme_ue) &&
+            memcmp(guti, &mme_ue->current.guti, sizeof(*guti)) == 0) {
+        if (match)
+            *match = MME_UE_MATCH_GUTI;
+        return mme_ue;
+    }
+
+    /* Only a NAS Attach Request may look up a pending GUTI. */
+    if (!allow_pending)
+        return NULL;
+
+    if (match)
+        *match = MME_UE_MATCH_PENDING_GUTI;
+    return mme_ue;
+}
+
+mme_ue_t *mme_ue_find_by_guti(const ogs_nas_eps_guti_t *guti)
+{
+    return find_ue_by_guti(guti, false, NULL);
 }
 
 mme_ue_t *mme_ue_find_by_s11_local_teid(uint32_t teid)
@@ -4230,7 +4222,8 @@ mme_ue_t *mme_ue_find_by_gn_local_teid(uint32_t teid)
     return ogs_hash_get(self.mme_gn_teid_hash, &teid, sizeof(teid));
 }
 
-mme_ue_t *mme_ue_find_by_message(const ogs_nas_eps_message_t *message)
+mme_ue_t *mme_ue_find_by_message(
+        const ogs_nas_eps_message_t *message, mme_ue_match_e *match)
 {
     mme_ue_t *mme_ue = NULL;
     const ogs_nas_eps_attach_request_t *attach_request = NULL;
@@ -4245,6 +4238,9 @@ mme_ue_t *mme_ue_find_by_message(const ogs_nas_eps_message_t *message)
     const ogs_nas_mobile_identity_tmsi_t *mobile_identity_tmsi = NULL;
     const served_gummei_t *served_gummei = NULL;
     ogs_nas_eps_guti_t ogs_nas_guti;
+
+    if (match)
+        *match = MME_UE_MATCH_NONE;
 
     switch (message->emm.h.message_type) {
     case OGS_NAS_EPS_ATTACH_REQUEST:
@@ -4266,6 +4262,8 @@ mme_ue_t *mme_ue_find_by_message(const ogs_nas_eps_message_t *message)
 
             mme_ue = mme_ue_find_by_imsi_bcd(imsi_bcd);
             if (mme_ue) {
+                if (match)
+                    *match = MME_UE_MATCH_IMSI;
                 ogs_info("[%s] known UE by IMSI", imsi_bcd);
             } else {
                 ogs_info("[%s] Unknown UE by IMSI", imsi_bcd);
@@ -4279,7 +4277,7 @@ mme_ue_t *mme_ue_find_by_message(const ogs_nas_eps_message_t *message)
             ogs_nas_guti.mme_code = eps_mobile_identity_guti->mme_code;
             ogs_nas_guti.m_tmsi = eps_mobile_identity_guti->m_tmsi;
 
-            mme_ue = mme_ue_find_by_guti(&ogs_nas_guti);
+            mme_ue = find_ue_by_guti(&ogs_nas_guti, true, match);
             if (mme_ue) {
                 ogs_info("[%s] Known UE by GUTI[G:%d,C:%d,M_TMSI:0x%x]",
                         mme_ue->imsi_bcd,
@@ -4311,7 +4309,7 @@ mme_ue_t *mme_ue_find_by_message(const ogs_nas_eps_message_t *message)
             ogs_nas_guti.mme_code = eps_mobile_identity_guti->mme_code;
             ogs_nas_guti.m_tmsi = eps_mobile_identity_guti->m_tmsi;
 
-            mme_ue = mme_ue_find_by_guti(&ogs_nas_guti);
+            mme_ue = find_ue_by_guti(&ogs_nas_guti, false, match);
             if (mme_ue) {
                 ogs_info("[%s] Known UE by GUTI[G:%d,C:%d,M_TMSI:0x%x]",
                         mme_ue->imsi_bcd,
@@ -4343,7 +4341,7 @@ mme_ue_t *mme_ue_find_by_message(const ogs_nas_eps_message_t *message)
             ogs_nas_guti.mme_code = eps_mobile_identity_guti->mme_code;
             ogs_nas_guti.m_tmsi = eps_mobile_identity_guti->m_tmsi;
 
-            mme_ue = mme_ue_find_by_guti(&ogs_nas_guti);
+            mme_ue = find_ue_by_guti(&ogs_nas_guti, false, match);
             if (mme_ue) {
                 ogs_info("[%s] Known UE by GUTI[G:%d,C:%d,M_TMSI:0x%x]",
                         mme_ue->imsi_bcd,
@@ -4378,7 +4376,7 @@ mme_ue_t *mme_ue_find_by_message(const ogs_nas_eps_message_t *message)
             ogs_nas_guti.mme_code = served_gummei->mme_code[0];
             ogs_nas_guti.m_tmsi = mobile_identity_tmsi->tmsi;
 
-            mme_ue = mme_ue_find_by_guti(&ogs_nas_guti);
+            mme_ue = find_ue_by_guti(&ogs_nas_guti, false, match);
             if (mme_ue) {
                 ogs_info("[%s] Known UE by GUTI[G:%d,C:%d,M_TMSI:0x%x]",
                         mme_ue->imsi_bcd,
@@ -4404,13 +4402,62 @@ mme_ue_t *mme_ue_find_by_message(const ogs_nas_eps_message_t *message)
     return mme_ue;
 }
 
-int mme_ue_set_imsi(mme_ue_t *mme_ue, char *imsi_bcd)
+static const char *mme_ue_imsi_source_name(mme_ue_imsi_source_e source)
+{
+    switch (source) {
+    case MME_UE_IMSI_FROM_ATTACH_REQUEST:
+        return "ATTACH_REQUEST";
+    case MME_UE_IMSI_FROM_IDENTITY_RESPONSE:
+        return "IDENTITY_RESPONSE";
+    case MME_UE_IMSI_FROM_SGSN_CONTEXT_RESPONSE:
+        return "SGSN_CONTEXT_RESPONSE";
+    case MME_UE_IMSI_FROM_AUTHENTICATION_RESPONSE:
+        return "AUTHENTICATION_RESPONSE";
+    }
+    return "UNKNOWN";
+}
+
+static const char *mme_ue_emm_state_name(mme_ue_t *mme_ue)
+{
+    ogs_assert(mme_ue);
+
+    if (OGS_FSM_CHECK(&mme_ue->sm, emm_state_de_registered))
+        return "DE_REGISTERED";
+    if (OGS_FSM_CHECK(&mme_ue->sm, emm_state_authentication))
+        return "AUTHENTICATION";
+    if (OGS_FSM_CHECK(&mme_ue->sm, emm_state_security_mode))
+        return "SECURITY_MODE";
+    if (OGS_FSM_CHECK(&mme_ue->sm, emm_state_initial_context_setup))
+        return "INITIAL_CONTEXT_SETUP";
+    if (OGS_FSM_CHECK(&mme_ue->sm, emm_state_registered))
+        return "REGISTERED";
+    if (OGS_FSM_CHECK(&mme_ue->sm, emm_state_ue_context_will_remove))
+        return "UE_CONTEXT_WILL_REMOVE";
+    if (OGS_FSM_CHECK(&mme_ue->sm, emm_state_exception))
+        return "EXCEPTION";
+
+    return "OTHER";
+}
+
+int mme_ue_set_imsi(mme_ue_t *mme_ue, char *imsi_bcd,
+        mme_ue_imsi_source_e source)
 {
     mme_ue_t *old_mme_ue = NULL;
     mme_sess_t *old_sess = NULL;
     mme_bearer_t *old_bearer = NULL;
     sgw_ue_t *sgw_ue = NULL, *old_sgw_ue = NULL;
+    uint16_t target_bitmap_before = 0;
+    bool target_had_imsi = false;
+    char target_imsi_bcd[OGS_MAX_IMSI_BCD_LEN+1];
+    int i;
     ogs_assert(mme_ue && imsi_bcd);
+
+    /*
+     * Remember who this context was before the overwrite below - by the
+     * time the migration logs, mme_ue->imsi_bcd is already the new IMSI.
+     */
+    target_had_imsi = MME_UE_HAVE_IMSI(mme_ue) ? true : false;
+    ogs_cpystrn(target_imsi_bcd, mme_ue->imsi_bcd, OGS_MAX_IMSI_BCD_LEN+1);
 
     /*
      * Issues: #4357
@@ -4428,33 +4475,85 @@ int mme_ue_set_imsi(mme_ue_t *mme_ue, char *imsi_bcd)
      * in mme_state_operational().
      */
     if (mme_ue->imsi_len != 0)
-        ogs_hash_set(mme_self()->imsi_ue_hash,
-                mme_ue->imsi, mme_ue->imsi_len, NULL);
+        ogs_hash_unset_if_owner(mme_self()->imsi_ue_hash,
+                mme_ue->imsi, mme_ue->imsi_len, mme_ue);
 
     ogs_cpystrn(mme_ue->imsi_bcd, imsi_bcd, OGS_MAX_IMSI_BCD_LEN+1);
     ogs_bcd_to_buffer(mme_ue->imsi_bcd, mme_ue->imsi, &mme_ue->imsi_len);
 
     /* Check if OLD mme_ue_t is existed */
     old_mme_ue = mme_ue_find_by_imsi(mme_ue->imsi, mme_ue->imsi_len);
+    if (old_mme_ue && (source == MME_UE_IMSI_FROM_ATTACH_REQUEST ||
+                source == MME_UE_IMSI_FROM_IDENTITY_RESPONSE)) {
+        /*
+         * The IMSI is not authenticated yet: the context that has it keeps
+         * it, and its sessions, until this one is. The security context of
+         * this one was not set up for that IMSI, so the request is
+         * authenticated, and the Authentication Response calls this
+         * function again (TS 24.301 5.5.1.2.7 f)).
+         */
+        CLEAR_SECURITY_CONTEXT(mme_ue);
+        old_mme_ue = NULL;
+    }
     if (old_mme_ue) {
         /* Check if OLD mme_ue_t is different with NEW mme_ue_t */
         if (ogs_pool_index(&mme_ue_pool, mme_ue) !=
             ogs_pool_index(&mme_ue_pool, old_mme_ue)) {
-            ogs_warn("[%s] OLD UE Context Release and old enb ue id[%d]", mme_ue->imsi_bcd, old_mme_ue->enb_ue_id);
+            ogs_warn("[%s] OLD UE Context Release, old enb ue id[%d]",
+                    mme_ue->imsi_bcd, old_mme_ue->enb_ue_id);
+
+            /*
+             * Who reached the OLD UE context migration?
+             *
+             *   AUTHENTICATION_RESPONSE  identity of an ATTACH_REQUEST or
+             *                            IDENTITY_RESPONSE, authenticated
+             *   SGSN_CONTEXT_RESPONSE    identity arrives mid-procedure
+             *
+             * The migration hands session, bearer, EBI and SGW-S11-TEID
+             * ownership from one context to another. Replacing it means
+             * keeping the context that owns the identity and moving the
+             * S1 association instead, so first we need to know which
+             * callers actually get here, and in what state.
+             */
+            ogs_warn("[MIGRATION-TRACK] source[%s] "
+                    "target_ue_id[%d] target_imsi[%s] target_state[%s] "
+                    "target_sessions[%d] target_bitmap[0x%04x]",
+                    mme_ue_imsi_source_name(source),
+                    mme_ue->id,
+                    target_had_imsi ? target_imsi_bcd : "Unknown",
+                    mme_ue_emm_state_name(mme_ue),
+                    ogs_list_count(&mme_ue->sess_list),
+                    mme_ue->ebi_bitmap);
+            ogs_warn("[MIGRATION-TRACK]     "
+                    "old_ue_id[%d] old_imsi[%s] old_state[%s] "
+                    "old_sessions[%d] old_bitmap[0x%04x] "
+                    "old_ecm_connected[%d]",
+                    old_mme_ue->id,
+                    old_mme_ue->imsi_bcd,
+                    mme_ue_emm_state_name(old_mme_ue),
+                    ogs_list_count(&old_mme_ue->sess_list),
+                    old_mme_ue->ebi_bitmap,
+                    ECM_CONNECTED(old_mme_ue) ? 1 : 0);
             if (ECM_CONNECTED(old_mme_ue)) {
-                enb_ue_t *enb_ue = enb_ue_find_by_id(old_mme_ue->enb_ue_id);
-                /* Implcit S1 release */
-                ogs_warn("[%s] Implicit S1 release, old enb ue id[%d]", mme_ue->imsi_bcd, old_mme_ue->enb_ue_id);
-                if (enb_ue) {
-                    ogs_warn("[%s]    ENB_UE_S1AP_ID[%d] MME_UE_S1AP_ID[%d]",
-                            old_mme_ue->imsi_bcd,
-                            enb_ue->enb_ue_s1ap_id,
-                            enb_ue->mme_ue_s1ap_id);
-                    enb_ue_remove(enb_ue);
-                } else {
-                    ogs_error("[%s] S1 Context has already been removed",
-                                old_mme_ue->imsi_bcd);
-                }
+                /*
+                 * Keep the old S1 context until the new attach/TAU procedure
+                 * is authenticated. CLEAR_S1_CONTEXT(mme_ue) will then send
+                 * UEContextReleaseCommand to the old E-UTRAN context.
+                 *
+                 * The hold is recorded in mme_ue rather than old_mme_ue,
+                 * which is removed below once its sessions have been moved
+                 * across.
+                 */
+                ogs_warn("[%s] Holding old S1 context", mme_ue->imsi_bcd);
+                HOLDING_S1_CONTEXT_FOR(mme_ue, old_mme_ue);
+
+                /*
+                 * Unlike the ordinary callers, nothing associates a new S1
+                 * context with old_mme_ue after this, so clear it here
+                 * rather than in the macro. ECM_IDLE(old_mme_ue) has to
+                 * see the context as released.
+                 */
+                old_mme_ue->enb_ue_id = OGS_INVALID_POOL_ID;
             }
 
     /*
@@ -4470,6 +4569,13 @@ int mme_ue_set_imsi(mme_ue_t *mme_ue, char *imsi_bcd)
      * Another GTPv2-C Transaction can cause fatal errors.
      */
             /* Phase-1 : Change MME-UE Context in Session Context */
+            target_bitmap_before = mme_ue->ebi_bitmap;
+            ogs_info("[EBI-TRACK] UE-MIGRATION begin: "
+                    "old_ue_id[%d] new_ue_id[%d] "
+                    "old_bitmap[0x%04x] new_bitmap[0x%04x] IMSI[%s]",
+                    old_mme_ue->id, mme_ue->id,
+                    old_mme_ue->ebi_bitmap, mme_ue->ebi_bitmap,
+                    mme_ue->imsi_bcd);
             ogs_list_for_each(&old_mme_ue->sess_list, old_sess) {
                 ogs_list_for_each(&old_sess->bearer_list, old_bearer) {
                     old_bearer->mme_ue_id = mme_ue->id;
@@ -4477,14 +4583,68 @@ int mme_ue_set_imsi(mme_ue_t *mme_ue, char *imsi_bcd)
                     if (mme_ebi_reserve(mme_ue, old_bearer->ebi) == OGS_OK)
                         ogs_info("Bearer reserved (EBI=%d IMSI=%s)",
                                 old_bearer->ebi, mme_ue->imsi_bcd);
-                    else
-                        ogs_error("Failed to reserve bearer (EBI=%d IMSI=%s)",
-                                old_bearer->ebi, mme_ue->imsi_bcd);
+                    else {
+                        /*
+                         * Interpreting the collision:
+                         *   - EBI bit set in target_bitmap_before:
+                         *     the target UE carried a stale reservation
+                         *     from before this migration.
+                         *   - EBI bit set only in target_bitmap_now:
+                         *     the source held duplicate bearer contexts
+                         *     with the same EBI (cross-check with the
+                         *     source dump's duplicate field).
+                         *
+                         * The target UE is NOT dumped here: its
+                         * sess_list is still empty before Phase-2, so a
+                         * SUMMARY would misreport the legitimately
+                         * migrated reservations as bitmap_only.
+                         */
+                        ogs_error("[EBI-TRACK] UE-MIGRATION reserve failed "
+                                "EBI[%d] target_bitmap_before[0x%04x] "
+                                "target_bitmap_now[0x%04x] IMSI[%s]",
+                                old_bearer->ebi,
+                                target_bitmap_before,
+                                mme_ue->ebi_bitmap,
+                                mme_ue->imsi_bcd);
+                        mme_ebi_track_dump(old_mme_ue,
+                                "UE-MIGRATION-SOURCE-RESERVE-FAIL");
+                    }
                 }
                 old_sess->mme_ue_id = mme_ue->id;
             }
+            ogs_info("[EBI-TRACK] UE-MIGRATION end: new_bitmap[0x%04x]",
+                    mme_ue->ebi_bitmap);
 
             /* Phase-2 : Move Session Context from OLD to NEW MME-UE Context */
+            ogs_assert(ogs_list_empty(&mme_ue->sess_list));
+
+            /*
+             * Preserve subscription data when migrating retained PDNs, even
+             * when the target already has a subscription but no PDNs.
+             *
+             * Keeping PDNs through GUTI re-attach authentication (#4577) also
+             * requires their APN data to survive old-UE removal. Commit
+             * d86e013f fixed this by transferring the subscription list and
+             * rebinding sess->session, which pointed into the old UE's array.
+             *
+             * mme_sess_set_session() now gives each PDN its own configuration
+             * and APN name. These allocations stay with the same PDN objects
+             * during migration, so pointer rebinding is no longer needed.
+             *
+             * The subscription list and default APN identifier must still
+             * move to the new UE. Free the target's previous subscription
+             * first, then clear the old count after the shallow copy so
+             * old-UE removal cannot free the transferred APN names.
+             */
+            ogs_assert(old_mme_ue->num_of_session <= OGS_MAX_NUM_OF_SESS);
+            mme_session_remove_all(mme_ue);
+            mme_ue->num_of_session = old_mme_ue->num_of_session;
+            mme_ue->context_identifier = old_mme_ue->context_identifier;
+            for (i = 0; i < mme_ue->num_of_session; i++) {
+                mme_ue->session[i] = old_mme_ue->session[i];
+            }
+            old_mme_ue->num_of_session = 0;
+
             memcpy(&mme_ue->sess_list,
                     &old_mme_ue->sess_list, sizeof(mme_ue->sess_list));
 
@@ -4499,22 +4659,23 @@ int mme_ue_set_imsi(mme_ue_t *mme_ue, char *imsi_bcd)
             {
                 ogs_error("[%s] old_sgw_ue not found for sgw_ue_id=%d",
                                mme_ue->imsi_bcd, old_mme_ue->sgw_ue_id);
-                sgw_ue->sgw_s11_teid = OGS_INVALID_POOL_ID; //storing the invalid poolid to s11_teid when old_sgw_ue is NULL 
-            } 
-            else 
+                sgw_ue->sgw_s11_teid = OGS_INVALID_POOL_ID; //storing the invalid poolid to s11_teid when old_sgw_ue is NULL
+            }
+            else
             {
                 sgw_ue->sgw_s11_teid = old_sgw_ue->sgw_s11_teid;
             }
-           
+
           mme_ue_remove(old_mme_ue);
         }
     }
 
-    if (mme_ue->imsi_len != 0)
-        ogs_hash_set(mme_self()->imsi_ue_hash,
-                mme_ue->imsi, mme_ue->imsi_len, NULL);
-
-    ogs_hash_set(self.imsi_ue_hash, mme_ue->imsi, mme_ue->imsi_len, mme_ue);
+    /* Register new IMSI in hash, unless another context keeps it.
+     * Old IMSI hash entry was already removed at the top of this function. */
+    old_mme_ue = mme_ue_find_by_imsi(mme_ue->imsi, mme_ue->imsi_len);
+    if (!old_mme_ue || old_mme_ue == mme_ue)
+        ogs_hash_set(self.imsi_ue_hash,
+                mme_ue->imsi, mme_ue->imsi_len, mme_ue);
 
     mme_ue->hssmap = mme_hssmap_find_by_imsi_bcd(mme_ue->imsi_bcd);
     if (mme_ue->hssmap) {
@@ -4641,77 +4802,23 @@ int mme_ue_xact_count(mme_ue_t *mme_ue, uint8_t org)
 
 void enb_ue_associate_mme_ue(enb_ue_t *enb_ue, mme_ue_t *mme_ue)
 {
-    /*
-     * The UE has a new S1 context here while an S10 relocation away from
-     * this MME was prepared but not completed (e.g. it returned to the
-     * source cell): the relocation is over, the sessions are this MME's.
-     */
-    if (mme_ue && enb_ue && mme_ue->enb_ue_id != enb_ue->id &&
-        (mme_ue->s10.state == MME_S10_SRC_REQUESTED ||
-         mme_ue->s10.state == MME_S10_SRC_FORWARDING ||
-         mme_ue->s10.state == MME_S10_SRC_PREPARED)) {
-        ogs_warn("[%s] S10 relocation abandoned: UE back on this MME",
-                mme_ue->imsi_bcd);
-        /*
-         * The target MME is told at once (Relocation Cancel) instead of
-         * waiting for its guard timer, and the forwarding tunnels on the
-         * source SGW go; the sessions stay with the UE on this MME.
-         */
-        mme_s10_source_abort(mme_ue, "UE back on this MME");
-    }
-    /*
-     * Source side of a completed relocation still being released (the
-     * source eNB has not confirmed the UE Context Release, or the source
-     * sessions are being deleted) and the UE starts a new S1 connection
-     * on this MME: the UE is back here, the release must not go on and
-     * the context must not stay "in relocation" (it would refuse every
-     * later Handover Required with state[12]).
-     */
-    if (mme_ue && mme_ue->s10.state == MME_S10_SRC_COMPLETING &&
-        mme_ue->enb_ue_id != enb_ue->id) {
-        ogs_warn("[%s] S10 source release interrupted: UE starts a new S1 "
-                "connection on this MME", mme_ue->imsi_bcd);
-        if (mme_ue->s10.guard)
-            ogs_timer_stop(mme_ue->s10.guard);
-        mme_ue->s10.state = MME_S10_NONE;
-        mme_ue_clear_indirect_tunnel(mme_ue);
-    }
-    /*
-     * The UE comes in with a new S1 connection (attach, TAU, Service
-     * Request) while a relocation to this MME was still unfinished: the
-     * relocation is over. Without this the context would stay "in
-     * relocation" and refuse every later handover.
-     */
-    if (mme_ue && mme_ue->s10.state >= MME_S10_TGT_CREATING &&
-        mme_ue->s10.state <= MME_S10_TGT_CLEANUP &&
-        mme_ue->enb_ue_id != enb_ue->id) {
-        ogs_warn("[%s] S10 relocation to this MME abandoned: UE starts a "
-                "new S1 connection", mme_ue->imsi_bcd);
-        {
-            /*
-             * A release of the abandoned target S1 context may still be
-             * pending with "remove the UE context" on completion: from now
-             * on only that S1 context goes, the UE context stays in use.
-             */
-            enb_ue_t *old_enb_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
-            if (old_enb_ue && old_enb_ue != enb_ue &&
-                old_enb_ue->ue_ctx_rel_action ==
-                    S1AP_UE_CTX_REL_UE_CONTEXT_REMOVE)
-                old_enb_ue->ue_ctx_rel_action =
-                    S1AP_UE_CTX_REL_S1_CONTEXT_REMOVE;
-        }
-        if (mme_ue->s10.guard)
-            ogs_timer_stop(mme_ue->s10.guard);
-        mme_ue->s10.xact_id = OGS_INVALID_POOL_ID;
-        mme_ue->s10.state = MME_S10_NONE;
-        mme_ue_clear_indirect_tunnel(mme_ue);
-    }
+    mme_enb_t *enb_obj = NULL;
 
     ogs_assert(mme_ue);
     ogs_assert(enb_ue);
 
     mme_ue->enb_ue_id = enb_ue->id;
     enb_ue->mme_ue_id = mme_ue->id;
+
+    /* Capture the eNB-ID so /ue-info can still report the last-attached
+     * cell after the enb_ue_t is freed at UE Context Release.  Skip
+     * silently if the eNB hasn't completed S1 Setup with an enb_id IE;
+     * a later association on a properly-set-up eNB will overwrite. */
+    enb_obj = mme_enb_find_by_id(enb_ue->enb_id);
+    if (enb_obj && enb_obj->enb_id_presence) {
+        mme_ue->last_enb_id = enb_obj->enb_id;
+        mme_ue->last_enb_id_presence = true;
+    }
 }
 
 void enb_ue_deassociate_mme_ue(enb_ue_t *enb_ue, mme_ue_t *mme_ue)
@@ -4865,7 +4972,6 @@ mme_sess_t *mme_sess_add(mme_ue_t *mme_ue, uint8_t pti)
     mme_bearer_t *bearer = NULL;
 
     ogs_assert(mme_ue);
-    ogs_assert(pti != OGS_NAS_PROCEDURE_TRANSACTION_IDENTITY_UNASSIGNED);
 
     ogs_pool_id_calloc(&mme_sess_pool, &sess);
     ogs_assert(sess);
@@ -4874,9 +4980,18 @@ mme_sess_t *mme_sess_add(mme_ue_t *mme_ue, uint8_t pti)
 
     sess->mme_ue_id = mme_ue->id;
     sess->pti = pti;
+    /* Explicit for clarity: OGS_INVALID_POOL_ID happens to be 0, so the
+     * pool calloc already guarantees this, but the DNS selection code
+     * depends on it and must not break if the constant ever changes. */
+    sess->dns_id = OGS_INVALID_POOL_ID;
 
     bearer = mme_bearer_add(sess);
-    ogs_assert(bearer);
+    if (!bearer) {
+        ogs_error("[%s] Failed to add default bearer (sess_id=%d, PTI=%u)",
+                mme_ue->imsi_bcd, sess->id, pti);
+        ogs_pool_id_free(&mme_sess_pool, sess);
+        return NULL;
+    }
 
     ogs_list_add(&mme_ue->sess_list, sess);
 
@@ -4902,6 +5017,10 @@ void mme_sess_remove(mme_sess_t *sess)
     OGS_TLV_CLEAR_DATA(&sess->pgw_pco);
     OGS_TLV_CLEAR_DATA(&sess->pgw_epco);
 
+    mme_dns_sess_clear(sess);
+
+    mme_sess_set_session(sess, NULL);
+
     ogs_pool_id_free(&mme_sess_pool, sess);
 
     stats_remove_mme_session();
@@ -4919,6 +5038,41 @@ void mme_sess_remove_all(mme_ue_t *mme_ue)
 
         sess = next_sess;
     }
+}
+
+void mme_sess_set_session(mme_sess_t *sess, const ogs_session_t *session)
+{
+    ogs_session_t *new_session = NULL;
+
+    ogs_assert(sess);
+
+    if (session) {
+        ogs_assert(session->name);
+        new_session = ogs_calloc(1, sizeof(*new_session));
+        ogs_assert(new_session);
+        new_session->name = ogs_strdup(session->name);
+        ogs_assert(new_session->name);
+
+        /* Copy only the EPC fields populated by S6a/Gn. Framed routes are
+         * delivered directly to the SMF and are not owned by the MME. */
+        new_session->context_identifier = session->context_identifier;
+        new_session->session_type = session->session_type;
+        new_session->qos = session->qos;
+        new_session->ambr = session->ambr;
+        new_session->ue_ip = session->ue_ip;
+        new_session->smf_ip = session->smf_ip;
+        memcpy(new_session->charging_characteristics,
+                session->charging_characteristics,
+                sizeof(new_session->charging_characteristics));
+        new_session->charging_characteristics_presence =
+            session->charging_characteristics_presence;
+    }
+
+    if (sess->session) {
+        ogs_free(sess->session->name);
+        ogs_free(sess->session);
+    }
+    sess->session = new_session;
 }
 
 mme_sess_t *mme_sess_find_by_pti(const mme_ue_t *mme_ue, uint8_t pti)
@@ -4963,7 +5117,7 @@ mme_sess_t *mme_sess_find_by_apn(const mme_ue_t *mme_ue, const char *apn)
 
     return NULL;
 }
-ogs_session_t *mme_session_add_allow_duplicate_apn(mme_ue_t *mme_ue, const char *apn, uint8_t session_type) { 
+ogs_session_t *mme_session_add_allow_duplicate_apn(mme_ue_t *mme_ue, const char *apn, uint8_t session_type) {
 //this function is using for adding the duplicate apn
     if (mme_ue->num_of_session >= OGS_MAX_NUM_OF_SESS) { //if pdn's more than 4, we can't allow to add the pdn's
         ogs_error("Cannot add more PDNs for UE[%s], max [%d] reached",
@@ -4976,7 +5130,7 @@ ogs_session_t *mme_session_add_allow_duplicate_apn(mme_ue_t *mme_ue, const char 
 
     new_session->name = ogs_strdup(apn);
     if (!new_session->name) return NULL;
-    new_session->context_identifier = mme_ue->num_of_session + 1; //adding new pdn session for the same apn 
+    new_session->context_identifier = mme_ue->num_of_session + 1; //adding new pdn session for the same apn
     new_session->session_type = session_type;  //copying the session type like ipv4 and ipv6 etc
     mme_ue->num_of_session++;
     return new_session;
@@ -4987,7 +5141,7 @@ void mme_session_remove_by_apn(mme_ue_t *mme_ue, const char *apn) {
     for (i = 0; i < mme_ue->num_of_session; i++) {
         if (mme_ue->session[i].name &&
             ogs_strcasecmp(mme_ue->session[i].name, apn) == 0) {
-            ogs_info("Removing stale PDN session for APN: %s", apn); 
+            ogs_info("Removing stale PDN session for APN: %s", apn);
             if (mme_ue->session[i].name)
                 ogs_free(mme_ue->session[i].name);
             memmove(&mme_ue->session[i], &mme_ue->session[i + 1],
@@ -5048,11 +5202,15 @@ mme_bearer_t *mme_bearer_add(mme_sess_t *sess)
     if (bearer->ebi == INVALID_EPS_BEARER_ID) {
         ogs_error("Bearer add failed: EBI pool exhausted (IMSI=%s)",
                 mme_ue->imsi_bcd);
-        ogs_pool_free(&mme_bearer_pool, bearer);
+        ogs_pool_id_free(&mme_bearer_pool, bearer);
         return NULL;
     }
 
-    ogs_info("Bearer added (EBI=%d IMSI=%s)", bearer->ebi, mme_ue->imsi_bcd);
+    ogs_info("[EBI-TRACK] Bearer added (EBI=%d ue_id=%d IMSI=%s "
+            "bitmap=0x%04x)",
+            bearer->ebi, mme_ue->id, mme_ue->imsi_bcd, mme_ue->ebi_bitmap);
+
+    bearer->trace_created = ogs_time_now();
 
     bearer->mme_ue_id = mme_ue->id;
     bearer->sess_id = sess->id;
@@ -5084,7 +5242,14 @@ void mme_bearer_remove(mme_bearer_t *bearer)
     sess = mme_sess_find_by_id(bearer->sess_id);
     ogs_assert(sess);
 
-    ogs_info("Bearer removed (EBI=%d IMSI=%s)", bearer->ebi, mme_ue->imsi_bcd);
+    ogs_info("[EBI-TRACK] Bearer removing (EBI=%d ue_id=%d IMSI=%s ESM=%s "
+            "AGE=%lldms bitmap_before=0x%04x)",
+            bearer->ebi, mme_ue->id, mme_ue->imsi_bcd,
+            mme_ebi_track_esm_state_name(bearer),
+            bearer->trace_created ? (long long)
+                ogs_time_to_msec(ogs_time_now() - bearer->trace_created) :
+                -1LL,
+            mme_ue->ebi_bitmap);
 
     memset(&e, 0, sizeof(e));
     e.bearer_id = bearer->id;
@@ -5185,6 +5350,25 @@ mme_bearer_t *mme_bearer_find_or_add_by_message(
             "ESM message type:%d, PTI:%d, EBI:%d",
             message->esm.h.message_type, pti, ebi);
 
+    /*
+     * TS 24.301 7.3.2: a PDN DISCONNECT REQUEST carries no EPS bearer
+     * identity in its ESM header.  Checking it here, before the generic
+     * non-zero-EBI lookup below returns the named bearer, keeps an
+     * assigned or reserved header EBI (6.5.2.6 a) from selecting the
+     * default or a dedicated bearer and dispatching the disconnect on it.
+     */
+    if (message->esm.h.message_type == OGS_NAS_EPS_PDN_DISCONNECT_REQUEST &&
+            ebi != OGS_NAS_EPS_BEARER_IDENTITY_UNASSIGNED) {
+        ogs_error("PDN disconnect with EBI[%d] in the ESM header", ebi);
+        if (pti != OGS_NAS_PROCEDURE_TRANSACTION_IDENTITY_UNASSIGNED) {
+            r = nas_eps_send_pdn_disconnect_reject(mme_ue, pti,
+                    OGS_NAS_ESM_CAUSE_INVALID_EPS_BEARER_IDENTITY);
+            ogs_expect(r == OGS_OK);
+            ogs_assert(r != OGS_ERROR);
+        }
+        return NULL;
+    }
+
     if (ebi != OGS_NAS_EPS_BEARER_IDENTITY_UNASSIGNED) {
         bearer = mme_bearer_find_by_ue_ebi(mme_ue, ebi);
         if (!bearer) {
@@ -5222,9 +5406,26 @@ mme_bearer_t *mme_bearer_find_or_add_by_message(
         if (!bearer) {
             ogs_error("No Bearer : Linked-EBI[%d]",
                     linked_eps_bearer_identity->eps_bearer_identity);
-            r = nas_eps_send_attach_reject(enb_ue, mme_ue,
-                    OGS_NAS_EMM_CAUSE_PROTOCOL_ERROR_UNSPECIFIED,
-                    OGS_NAS_ESM_CAUSE_PROTOCOL_ERROR_UNSPECIFIED);
+            r = nas_eps_send_pdn_disconnect_reject(mme_ue, pti,
+                    OGS_NAS_ESM_CAUSE_INVALID_EPS_BEARER_IDENTITY);
+            ogs_expect(r == OGS_OK);
+            ogs_assert(r != OGS_ERROR);
+            return NULL;
+        }
+
+        /*
+         * TS 24.301 6.5.2.2: the Linked EBI of a PDN DISCONNECT REQUEST
+         * identifies the default bearer of the PDN connection.  A dedicated
+         * bearer here is an invalid EPS bearer identity and 6.5.2.6 says to
+         * answer with PDN DISCONNECT REJECT cause #43, not to dispatch the
+         * disconnect on the dedicated bearer's ESM state machine.
+         */
+        sess = mme_sess_find_by_id(bearer->sess_id);
+        if (!sess || mme_default_bearer_in_sess(sess) != bearer) {
+            ogs_error("PDN disconnect for non-default Linked-EBI[%d]",
+                    linked_eps_bearer_identity->eps_bearer_identity);
+            r = nas_eps_send_pdn_disconnect_reject(mme_ue, pti,
+                    OGS_NAS_ESM_CAUSE_INVALID_EPS_BEARER_IDENTITY);
             ogs_expect(r == OGS_OK);
             ogs_assert(r != OGS_ERROR);
             return NULL;
@@ -5413,6 +5614,7 @@ void mme_session_remove_all(mme_ue_t *mme_ue)
         if (mme_ue->session[i].name)
             ogs_free(mme_ue->session[i].name);
     }
+    memset(mme_ue->session, 0, sizeof(mme_ue->session));
 
     mme_ue->num_of_session = 0;
 }
@@ -5601,6 +5803,113 @@ int mme_m_tmsi_free(mme_m_tmsi_t *m_tmsi)
  * Bitmap-based tracking avoids ownership issues with pool-internal
  * pointers (ebi_node) and supports safe EBI reservation.
  */
+/* [EBI-TRACK] instrumentation ------------------------------------------
+ *
+ * Debug aid for the 2026-07-19 production MME crash:
+ *   ERROR: No available EBI (range 5-15)
+ *   ERROR: Bearer add failed: EBI pool exhausted
+ *   FATAL: mme_s11_handle_create_bearer_request: Assertion `bearer' failed.
+ *
+ * Shortly before the crash, the same UE retained bearer contexts
+ * (EBI 10..15) outside ESM-ACTIVE state ("No active EPS bearer [n]").
+ * Those contexts, or their corresponding EBI bitmap reservations,
+ * were apparently not released before subsequent Create Bearer
+ * Requests exhausted the per-UE EBI range.  These helpers surface
+ * every EBI state change and dump all bearer contexts of a UE so
+ * the leak path can be identified, not to prove a presumed cause.
+ */
+const char *mme_ebi_track_esm_state_name(mme_bearer_t *bearer)
+{
+    ogs_assert(bearer);
+
+    if (OGS_FSM_CHECK(&bearer->sm, esm_state_active))
+        return "ACTIVE";
+    if (OGS_FSM_CHECK(&bearer->sm, esm_state_inactive))
+        return "INACTIVE";
+    if (OGS_FSM_CHECK(&bearer->sm, esm_state_pdn_will_disconnect))
+        return "PDN-WILL-DISCONNECT";
+    if (OGS_FSM_CHECK(&bearer->sm, esm_state_pdn_did_disconnect))
+        return "PDN-DID-DISCONNECT";
+    if (OGS_FSM_CHECK(&bearer->sm, esm_state_bearer_deactivated))
+        return "BEARER-DEACTIVATED";
+    if (OGS_FSM_CHECK(&bearer->sm, esm_state_exception))
+        return "EXCEPTION";
+
+    return "UNKNOWN";
+}
+
+void mme_ebi_track_dump(mme_ue_t *mme_ue, const char *reason)
+{
+    mme_sess_t *sess = NULL;
+    mme_bearer_t *bearer = NULL;
+    ogs_time_t now = ogs_time_now();
+    int num_bearer = 0;
+    uint8_t ebi;
+    uint16_t ebi_mask = 0;
+    uint16_t bearer_bitmap = 0, duplicate_bitmap = 0;
+    uint16_t bitmap_only, bearer_only;
+
+    ogs_assert(mme_ue);
+
+    for (ebi = MIN_EPS_BEARER_ID; ebi <= MAX_EPS_BEARER_ID; ebi++)
+        ebi_mask |= (1U << ebi);
+
+    ogs_error("[EBI-TRACK] ===== EBI DUMP (%s) ue_id[%d] IMSI[%s] "
+            "bitmap[0x%04x] =====",
+            reason ? reason : "-",
+            mme_ue->id, mme_ue->imsi_bcd, mme_ue->ebi_bitmap);
+
+    ogs_list_for_each(&mme_ue->sess_list, sess) {
+        ogs_list_for_each(&sess->bearer_list, bearer) {
+            num_bearer++;
+            if (bearer->ebi >= MIN_EPS_BEARER_ID &&
+                bearer->ebi <= MAX_EPS_BEARER_ID) {
+                uint16_t ebi_bit = (uint16_t)(1U << bearer->ebi);
+
+                if (bearer_bitmap & ebi_bit)
+                    duplicate_bitmap |= ebi_bit;
+                bearer_bitmap |= ebi_bit;
+            } else {
+                /* Diagnostic code must not crash on a corrupted
+                 * context: guard the shift below against out-of-range
+                 * EBI values instead of computing (1U << ebi) blindly. */
+                ogs_error("[EBI-TRACK]   INVALID EBI[%d] "
+                        "outside range[%d-%d]",
+                        bearer->ebi,
+                        MIN_EPS_BEARER_ID, MAX_EPS_BEARER_ID);
+            }
+            ogs_error("[EBI-TRACK]   EBI[%d] APN[%s] ESM[%s] AGE[%lldms] "
+                    "ENB_S1U_TEID[0x%x] SGW_S1U_TEID[0x%x]",
+                    bearer->ebi,
+                    (sess->session && sess->session->name) ?
+                        sess->session->name : "-",
+                    mme_ebi_track_esm_state_name(bearer),
+                    bearer->trace_created ? (long long)
+                        ogs_time_to_msec(now - bearer->trace_created) : -1LL,
+                    bearer->enb_s1u_teid, bearer->sgw_s1u_teid);
+        }
+    }
+
+    /* Reconcile the EBI bitmap against the actual bearer contexts:
+     *   bitmap_only  != 0 : EBI bit set but no bearer context
+     *                       (missing mme_ebi_free() or migration bug)
+     *   bearer_only  != 0 : bearer context exists but EBI bit clear
+     *                       (freed while the context survived)
+     *   duplicate    != 0 : two bearer contexts share the same EBI
+     *   all zero + full   : genuine bearer context accumulation */
+    bitmap_only = (mme_ue->ebi_bitmap & ebi_mask) & ~bearer_bitmap;
+    bearer_only = bearer_bitmap & ~(mme_ue->ebi_bitmap & ebi_mask);
+
+    ogs_error("[EBI-TRACK] SUMMARY bitmap[0x%04x] bearer_bitmap[0x%04x] "
+            "bitmap_only[0x%04x] bearer_only[0x%04x] duplicate[0x%04x]",
+            mme_ue->ebi_bitmap, bearer_bitmap,
+            bitmap_only, bearer_only, duplicate_bitmap);
+
+    ogs_error("[EBI-TRACK] ===== END DUMP: %d bearer context(s) =====",
+            num_bearer);
+}
+/* --------------------------------------------------------------------- */
+
 uint8_t mme_ebi_alloc(mme_ue_t *mme_ue)
 {
     uint8_t ebi;
@@ -5610,14 +5919,17 @@ uint8_t mme_ebi_alloc(mme_ue_t *mme_ue)
     for (ebi = MIN_EPS_BEARER_ID; ebi <= MAX_EPS_BEARER_ID; ebi++) {
 
         if (!(mme_ue->ebi_bitmap & (1 << ebi))) {
-            mme_ue->ebi_bitmap |= (1 << ebi);
-            ogs_debug("EBI allocated [%d]", ebi);
+            mme_ue->ebi_bitmap |= (1U << ebi);
+            ogs_info("[EBI-TRACK] EBI allocated [%d] ue_id[%d] IMSI[%s] "
+                    "bitmap[0x%04x]",
+                    ebi, mme_ue->id, mme_ue->imsi_bcd, mme_ue->ebi_bitmap);
             return ebi;
         }
     }
 
     ogs_error("No available EBI (range %d-%d)",
             MIN_EPS_BEARER_ID, MAX_EPS_BEARER_ID);
+    mme_ebi_track_dump(mme_ue, "ALLOC-FAIL");
 
     return INVALID_EPS_BEARER_ID; /* no available EBI */
 }
@@ -5631,9 +5943,21 @@ int mme_ebi_free(mme_ue_t *mme_ue, int ebi)
         return OGS_ERROR;
     }
 
-    mme_ue->ebi_bitmap &= ~(1 << ebi);
+    if (!(mme_ue->ebi_bitmap & (1U << ebi))) {
+        /* Not necessarily a double free: a missed bitmap migration or
+         * an ownership change after a failed reservation also lands
+         * here.  Either way this must not happen in normal operation,
+         * so dump the full context. */
+        ogs_error("[EBI-TRACK] FREE-UNRESERVED EBI[%d] not marked "
+                "allocated ue_id[%d] IMSI[%s] bitmap[0x%04x]",
+                ebi, mme_ue->id, mme_ue->imsi_bcd, mme_ue->ebi_bitmap);
+        mme_ebi_track_dump(mme_ue, "FREE-UNRESERVED");
+    }
 
-    ogs_debug("EBI freed [%d]", ebi);
+    mme_ue->ebi_bitmap &= ~(1U << ebi);
+
+    ogs_info("[EBI-TRACK] EBI freed [%d] ue_id[%d] IMSI[%s] bitmap[0x%04x]",
+            ebi, mme_ue->id, mme_ue->imsi_bcd, mme_ue->ebi_bitmap);
 
     return OGS_OK;
 }
@@ -5647,13 +5971,22 @@ int mme_ebi_reserve(mme_ue_t *mme_ue, int ebi)
         return OGS_ERROR;
     }
 
-    if (mme_ue->ebi_bitmap & (1 << ebi)) {
-        ogs_error("EBI [%d] already reserved", ebi);
+    if (mme_ue->ebi_bitmap & (1U << ebi)) {
+        /* No mme_ebi_track_dump() here: the only caller is the
+         * Phase-1 UE migration loop, where the target UE's sess_list
+         * is still empty while its bitmap already holds legitimately
+         * migrated reservations -- a dump SUMMARY at this point would
+         * misreport those pending bits as bitmap_only. */
+        ogs_error("[EBI-TRACK] RESERVE-COLLISION EBI[%d] already reserved "
+                "ue_id[%d] IMSI[%s] bitmap[0x%04x]",
+                ebi, mme_ue->id, mme_ue->imsi_bcd, mme_ue->ebi_bitmap);
         return OGS_ERROR;
     }
 
-    mme_ue->ebi_bitmap |= (1 << ebi);
-    ogs_debug("EBI reserved [%d]", ebi);
+    mme_ue->ebi_bitmap |= (1U << ebi);
+    ogs_info("[EBI-TRACK] EBI reserved [%d] ue_id[%d] IMSI[%s] "
+            "bitmap[0x%04x]",
+            ebi, mme_ue->id, mme_ue->imsi_bcd, mme_ue->ebi_bitmap);
     return OGS_OK;
 }
 
@@ -5698,6 +6031,11 @@ void mme_ue_save_memento(mme_ue_t *mme_ue, mme_ue_memento_t *memento)
     ogs_assert(mme_ue);
     ogs_assert(memento);
 
+    memento->ue_ksi = mme_ue->nas_eps.ue.ksi;
+    memento->ue_tsc = mme_ue->nas_eps.ue.tsc;
+    memento->mme_ksi = mme_ue->nas_eps.mme.ksi;
+    memento->mme_tsc = mme_ue->nas_eps.mme.tsc;
+
     memcpy(&memento->ue_network_capability,
             &mme_ue->ue_network_capability,
             sizeof(memento->ue_network_capability));
@@ -5718,6 +6056,7 @@ void mme_ue_save_memento(mme_ue_t *mme_ue, mme_ue_memento_t *memento)
            OGS_SHA256_DIGEST_SIZE / 2);
     memento->dl_count = mme_ue->dl_count;
     memento->ul_count = mme_ue->ul_count.i32;
+    memento->ul_count_accepted = mme_ue->ul_count_accepted;
     memcpy(memento->kenb, mme_ue->kenb, OGS_SHA256_DIGEST_SIZE);
     memcpy(memento->hash_mme, mme_ue->hash_mme, OGS_HASH_MME_LEN);
     memento->nonceue = mme_ue->nonceue;
@@ -5735,6 +6074,11 @@ void mme_ue_restore_memento(mme_ue_t *mme_ue, const mme_ue_memento_t *memento)
     ogs_assert(mme_ue);
     ogs_assert(memento);
 
+    mme_ue->nas_eps.ue.ksi = memento->ue_ksi;
+    mme_ue->nas_eps.ue.tsc = memento->ue_tsc;
+    mme_ue->nas_eps.mme.ksi = memento->mme_ksi;
+    mme_ue->nas_eps.mme.tsc = memento->mme_tsc;
+
     memcpy(&mme_ue->ue_network_capability,
             &memento->ue_network_capability,
             sizeof(mme_ue->ue_network_capability));
@@ -5749,12 +6093,16 @@ void mme_ue_restore_memento(mme_ue_t *mme_ue, const mme_ue_memento_t *memento)
     memcpy(mme_ue->kasme, memento->kasme, OGS_SHA256_DIGEST_SIZE);
     memcpy(mme_ue->rand, memento->rand, OGS_RAND_LEN);
     memcpy(mme_ue->autn, memento->autn, OGS_AUTN_LEN);
+    /* TS 24.301 4.4.3.1: keys that were not replaced keep their NAS COUNT */
+    if (memcmp(mme_ue->knas_int, memento->knas_int,
+            OGS_SHA256_DIGEST_SIZE / 2))
+        mme_ue->dl_count = memento->dl_count;
     memcpy(mme_ue->knas_int, memento->knas_int,
            OGS_SHA256_DIGEST_SIZE / 2);
     memcpy(mme_ue->knas_enc, memento->knas_enc,
            OGS_SHA256_DIGEST_SIZE / 2);
-    mme_ue->dl_count = memento->dl_count;
     mme_ue->ul_count.i32 = memento->ul_count;
+    mme_ue->ul_count_accepted = memento->ul_count_accepted;
     memcpy(mme_ue->kenb, memento->kenb, OGS_SHA256_DIGEST_SIZE);
     memcpy(mme_ue->hash_mme, memento->hash_mme, OGS_HASH_MME_LEN);
     mme_ue->nonceue = memento->nonceue;

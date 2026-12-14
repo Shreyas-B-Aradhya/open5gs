@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2019-2024 by Sukchan Lee <acetcom@gmail.com>
+ * Copyright (C) 2019-2026 by Sukchan Lee <acetcom@gmail.com>
  *
  * This file is part of Open5GS.
  *
@@ -30,34 +30,19 @@
 #include "mme-s11-build.h"
 #include "s1ap-build.h"
 #include "s1ap-handler.h"
-#include "mme-s10-handler.h"
 
 #include "mme-path.h"
 #include "mme-sm.h"
 
-static bool maximum_number_of_enbs_is_reached(void)
-{
-    mme_enb_t *enb = NULL, *next_enb = NULL;
-    int number_of_enbs_online = 0;
-
-    ogs_list_for_each_safe(&mme_self()->enb_list, next_enb, enb) {
-        if (enb->state.s1_setup_success) {
-            number_of_enbs_online++;
-        }
-    }
-
-    return number_of_enbs_online >= ogs_global_conf()->max.peer;
-}
-
-static bool enb_plmn_id_is_foreign(mme_enb_t *enb)
+static bool enb_plmn_id_is_foreign(const ogs_eps_tai_t *tai_list, int num_of_tai)
 {
     int i, j, k;
 
     for (i = 0; i < mme_self()->num_of_served_gummei; i++) {
         for (j = 0; j < mme_self()->served_gummei[i].num_of_plmn_id; j++) {
-            for (k = 0; k < enb->num_of_supported_ta_list; k++) {
+            for (k = 0; k < num_of_tai; k++) {
                 if (memcmp(&mme_self()->served_gummei[i].plmn_id[j],
-                            &enb->supported_ta_list[k].plmn_id,
+                            &tai_list[k].plmn_id,
                             OGS_PLMN_ID_LEN) == 0)
                     return false;
             }
@@ -67,27 +52,170 @@ static bool enb_plmn_id_is_foreign(mme_enb_t *enb)
     return true;
 }
 
-static bool served_tai_is_found(mme_enb_t *enb)
+static enb_ue_t *s1ap_find_enb_ue_by_message_ue_ids(
+        mme_enb_t *enb, S1AP_MME_UE_S1AP_ID_t *MME_UE_S1AP_ID,
+        S1AP_ENB_UE_S1AP_ID_t *ENB_UE_S1AP_ID)
 {
-    int i;
-    int served_tai_index;
+    int r;
+    enb_ue_t *enb_ue = NULL;
 
-    for (i = 0; i < enb->num_of_supported_ta_list; i++) {
-        served_tai_index = mme_find_served_tai(&enb->supported_ta_list[i]);
-        if (served_tai_index >= 0 &&
-                served_tai_index < OGS_MAX_NUM_OF_SUPPORTED_TA) {
-            ogs_debug("    SERVED_TAI_INDEX[%d]", served_tai_index);
-            return true;
-        }
+    ogs_assert(enb);
+
+    if (!ENB_UE_S1AP_ID) {
+        ogs_error("No ENB_UE_S1AP_ID");
+        r = s1ap_send_error_indication(enb, NULL, NULL,
+                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return NULL;
+    }
+
+    if (*ENB_UE_S1AP_ID > 0x00ffffff) {
+        ogs_error("Invalid ENB_UE_S1AP_ID [%ld]", *ENB_UE_S1AP_ID);
+        r = s1ap_send_error_indication(enb, NULL, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return NULL;
+    }
+
+    if (!MME_UE_S1AP_ID) {
+        ogs_error("No MME_UE_S1AP_ID");
+        r = s1ap_send_error_indication(enb, NULL, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return NULL;
+    }
+
+    enb_ue = enb_ue_find_by_mme_ue_s1ap_id(*MME_UE_S1AP_ID);
+    if (!enb_ue) {
+        ogs_error("No eNB UE Context : MME_UE_S1AP_ID[%lld]",
+                (long long)*MME_UE_S1AP_ID);
+        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return NULL;
+    }
+
+    if (enb_ue->enb_id != enb->id) {
+        ogs_error("MME_UE_S1AP_ID[%lld] does not belong to this eNB "
+                "[UE:eNB-ID:%llu, Message:eNB-ID:%llu]",
+                (long long)*MME_UE_S1AP_ID,
+                (unsigned long long)enb_ue->enb_id,
+                (unsigned long long)enb->id);
+        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return NULL;
+    }
+
+    if (enb_ue->enb_ue_s1ap_id != *ENB_UE_S1AP_ID) {
+        ogs_error("Invalid ENB_UE_S1AP_ID[%lld] for "
+                "MME_UE_S1AP_ID[%lld] [expected:%u]",
+                (long long)*ENB_UE_S1AP_ID,
+                (long long)*MME_UE_S1AP_ID,
+                enb_ue->enb_ue_s1ap_id);
+        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return NULL;
+    }
+
+    return enb_ue;
+}
+
+static bool enb_has_served_tai(ogs_eps_tai_t *tai_list, int num_of_tai)
+{
+    int i, index;
+
+    for (i = 0; i < num_of_tai; i++) {
+        index = mme_find_served_tai(&tai_list[i]);
+        if (index < 0)
+            continue;
+
+        ogs_debug("    SERVED_TAI_INDEX[%d]", index);
+        return true;
     }
 
     return false;
 }
 
+static int parse_supported_tas(
+        const S1AP_SupportedTAs_t *SupportedTAs, ogs_eps_tai_t *tai_list)
+{
+    int i, j, num_of_tai = 0;
+
+    for (i = 0;
+            i < OGS_ASN_LIST_COUNT(SupportedTAs) &&
+            num_of_tai < OGS_MAX_NUM_OF_SUPPORTED_TA;
+            i++) {
+        S1AP_SupportedTAs_Item_t *SupportedTAs_Item = NULL;
+        S1AP_TAC_t *tAC = NULL;
+
+        SupportedTAs_Item = OGS_ASN_LIST_GET(SupportedTAs, i);
+        ogs_assert(SupportedTAs_Item);
+        tAC = &SupportedTAs_Item->tAC;
+        ogs_assert(tAC);
+
+        if (!SupportedTAs_Item->broadcastPLMNs) {
+            ogs_error("No SupportedTAs_Item->broadcastPLMNs");
+            return OGS_ERROR;
+        }
+
+        for (j = 0; j < OGS_ASN_LIST_COUNT(
+                    SupportedTAs_Item->broadcastPLMNs); j++) {
+            S1AP_PLMNidentity_t *pLMNidentity = NULL;
+            ogs_eps_tai_t *tai;
+
+            pLMNidentity =
+                OGS_ASN_LIST_GET(SupportedTAs_Item->broadcastPLMNs, j);
+            ogs_assert(pLMNidentity);
+
+            if (num_of_tai >= OGS_MAX_NUM_OF_SUPPORTED_TA) {
+                ogs_error("Too many supported TAIs (maximum %d)",
+                        OGS_MAX_NUM_OF_SUPPORTED_TA);
+                break;
+            }
+
+            if (tAC->size != sizeof(uint16_t)) {
+                ogs_error("Invalid tAC size = %d (expected %d)",
+                        (int)tAC->size, (int)sizeof(uint16_t));
+                return OGS_ERROR;
+            }
+
+            if (pLMNidentity->size != sizeof(ogs_plmn_id_t)) {
+                ogs_error("Invalid pLMNidentity size = %d (expected %d)",
+                        (int)pLMNidentity->size,
+                        (int)sizeof(ogs_plmn_id_t));
+                return OGS_ERROR;
+            }
+
+            tai = &tai_list[num_of_tai++];
+            memcpy(&tai->tac, tAC->buf, sizeof(tai->tac));
+            tai->tac = be16toh(tai->tac);
+            memcpy(&tai->plmn_id, pLMNidentity->buf, sizeof(tai->plmn_id));
+            ogs_debug("    PLMN_ID[MCC:%d MNC:%d] TAC[%d]",
+                    ogs_plmn_id_mcc(&tai->plmn_id),
+                    ogs_plmn_id_mnc(&tai->plmn_id), tai->tac);
+        }
+    }
+
+    return num_of_tai;
+}
+
 void s1ap_handle_s1_setup_request(mme_enb_t *enb, ogs_s1ap_message_t *message)
 {
     char buf[OGS_ADDRSTRLEN];
-    int i, j, r;
+    int i, r;
+    ogs_eps_tai_t tai_list[OGS_MAX_NUM_OF_SUPPORTED_TA];
+    int num_of_tai = 0;
 
     S1AP_InitiatingMessage_t *initiatingMessage = NULL;
     S1AP_S1SetupRequest_t *S1SetupRequest = NULL;
@@ -96,10 +224,12 @@ void s1ap_handle_s1_setup_request(mme_enb_t *enb, ogs_s1ap_message_t *message)
     S1AP_Global_ENB_ID_t *Global_ENB_ID = NULL;
     S1AP_SupportedTAs_t *SupportedTAs = NULL;
     S1AP_PagingDRX_t *PagingDRX = NULL;
+    S1AP_ENBname_t *ENBname = NULL;
 
     uint32_t enb_id;
-    S1AP_Cause_PR group = S1AP_Cause_PR_NOTHING;
-    long cause = 0;
+    S1AP_Cause_PR failure_group = S1AP_Cause_PR_protocol;
+    long failure_cause = S1AP_CauseProtocol_semantic_error;
+    S1AP_CriticalityDiagnostics_t *diagnostics = NULL;
 
     ogs_assert(enb);
     ogs_assert(enb->sctp.sock);
@@ -107,22 +237,25 @@ void s1ap_handle_s1_setup_request(mme_enb_t *enb, ogs_s1ap_message_t *message)
     ogs_assert(message);
     initiatingMessage = message->choice.initiatingMessage;
     ogs_assert(initiatingMessage);
-    S1SetupRequest = &initiatingMessage->value.choice.S1SetupRequest;
+    S1SetupRequest = initiatingMessage->value.choice.S1SetupRequest;
     ogs_assert(S1SetupRequest);
 
     ogs_debug("S1SetupRequest");
 
-    for (i = 0; i < S1SetupRequest->protocolIEs.list.count; i++) {
-        ie = S1SetupRequest->protocolIEs.list.array[i];
+    for (i = 0; i < OGS_ASN_LIST_COUNT(S1SetupRequest->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(S1SetupRequest->protocolIEs, i);
         switch (ie->id) {
         case S1AP_ProtocolIE_ID_id_Global_ENB_ID:
-            Global_ENB_ID = &ie->value.choice.Global_ENB_ID;
+            Global_ENB_ID = ie->value.choice.Global_ENB_ID;
             break;
         case S1AP_ProtocolIE_ID_id_SupportedTAs:
-            SupportedTAs = &ie->value.choice.SupportedTAs;
+            SupportedTAs = ie->value.choice.SupportedTAs;
             break;
         case S1AP_ProtocolIE_ID_id_DefaultPagingDRX:
-            PagingDRX = &ie->value.choice.PagingDRX;
+            PagingDRX = ie->value.choice.PagingDRX;
+            break;
+        case S1AP_ProtocolIE_ID_id_eNBname:
+            ENBname = ie->value.choice.ENBname;
             break;
         default:
             break;
@@ -131,172 +264,91 @@ void s1ap_handle_s1_setup_request(mme_enb_t *enb, ogs_s1ap_message_t *message)
 
     if (!Global_ENB_ID) {
         ogs_error("No Global_ENB_ID");
-        group = S1AP_Cause_PR_misc;
-        cause = S1AP_CauseProtocol_semantic_error;
+        goto respond;
+    }
 
-        r = s1ap_send_s1_setup_failure(enb, group, cause);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
+    if (!Global_ENB_ID->eNB_ID) {
+        ogs_error("No Global_ENB_ID->eNB_ID");
+        goto respond;
     }
 
     if (Global_ENB_ID->pLMNidentity.size != sizeof(enb->plmn_id)) {
         ogs_error("Invalid PLMNIdentity size = %d (expected %d)",
                 (int)Global_ENB_ID->pLMNidentity.size,
                 (int)sizeof(enb->plmn_id));
-        group = S1AP_Cause_PR_misc;
-        cause = S1AP_CauseProtocol_semantic_error;
-
-        r = s1ap_send_s1_setup_failure(enb, group, cause);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
+        goto respond;
     }
 
     if (!SupportedTAs) {
         ogs_error("No SupportedTAs");
-        group = S1AP_Cause_PR_misc;
-        cause = S1AP_CauseProtocol_semantic_error;
-
-        r = s1ap_send_s1_setup_failure(enb, group, cause);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
+        /* TS 36.413 10.3.5: report the missing "reject" IE */
+        diagnostics = ogs_s1ap_build_criticality_diagnostics(
+                NULL, S1AP_ProtocolIE_ID_id_SupportedTAs);
+        goto respond;
     }
 
-    ogs_s1ap_ENB_ID_to_uint32(&Global_ENB_ID->eNB_ID, &enb_id);
+    if (ogs_s1ap_ENB_ID_to_uint32(
+                Global_ENB_ID->eNB_ID, &enb_id) != OGS_OK) {
+        ogs_error("Invalid or unsupported Global_ENB_ID->eNB_ID");
+        goto respond;
+    }
     ogs_debug("    IP[%s] ENB_ID[%d]", OGS_ADDR(enb->sctp.addr, buf), enb_id);
-
-    mme_enb_set_enb_id(enb, enb_id);
-
-    memcpy(&enb->plmn_id,
-            Global_ENB_ID->pLMNidentity.buf, sizeof(enb->plmn_id));
-    ogs_debug("    PLMN_ID[MCC:%d MNC:%d]",
-            ogs_plmn_id_mcc(&enb->plmn_id), ogs_plmn_id_mnc(&enb->plmn_id));
 
     if (PagingDRX)
         ogs_debug("    PagingDRX[%ld]", *PagingDRX);
 
-    /* Parse Supported TA */
-    for (i = 0, enb->num_of_supported_ta_list = 0;
-            i < SupportedTAs->list.count &&
-            enb->num_of_supported_ta_list < OGS_MAX_NUM_OF_SUPPORTED_TA;
-            i++) {
-        S1AP_SupportedTAs_Item_t *SupportedTAs_Item = NULL;
-        S1AP_TAC_t *tAC = NULL;
+    num_of_tai = parse_supported_tas(SupportedTAs, tai_list);
+    if (num_of_tai < 0)
+        goto respond;
 
-        SupportedTAs_Item =
-            (S1AP_SupportedTAs_Item_t *)SupportedTAs->list.array[i];
-        ogs_assert(SupportedTAs_Item);
-        tAC = &SupportedTAs_Item->tAC;
-        ogs_assert(tAC);
+    if (mme_self()->num_of_setup_enb >= ogs_global_conf()->max.peer) {
+        ogs_warn("S1-Setup failure: configured eNB limit reached");
+        failure_group = S1AP_Cause_PR_misc;
+        failure_cause = S1AP_CauseMisc_unspecified;
+    } else if (enb_plmn_id_is_foreign(tai_list, num_of_tai)) {
+        /* TS 36.413 8.7.3.4 */
+        ogs_warn("S1-Setup failure: no advertised PLMN is served");
+        failure_group = S1AP_Cause_PR_misc;
+        failure_cause = S1AP_CauseMisc_unknown_PLMN;
+    } else if (!enb_has_served_tai(tai_list, num_of_tai)) {
+        ogs_warn("S1-Setup failure: no advertised TAI matches mme.tai");
+        failure_group = S1AP_Cause_PR_misc;
+        failure_cause = S1AP_CauseMisc_unknown_PLMN;
+    } else {
+        failure_group = S1AP_Cause_PR_NOTHING;
+    }
 
-        for (j = 0; j < SupportedTAs_Item->broadcastPLMNs.list.count; j++) {
-            S1AP_PLMNidentity_t *pLMNidentity = NULL;
-            pLMNidentity = (S1AP_PLMNidentity_t *)
-                SupportedTAs_Item->broadcastPLMNs.list.array[j];
-            ogs_assert(pLMNidentity);
+respond:
+    if (failure_group == S1AP_Cause_PR_NOTHING) {
+        /* Preserve the accepted eNB configuration if a repeat S1 Setup fails. */
+        memcpy(&enb->plmn_id,
+                Global_ENB_ID->pLMNidentity.buf, sizeof(enb->plmn_id));
+        ogs_debug("    PLMN_ID[MCC:%d MNC:%d]",
+                ogs_plmn_id_mcc(&enb->plmn_id), ogs_plmn_id_mnc(&enb->plmn_id));
 
-            if (enb->num_of_supported_ta_list >=
-                    OGS_ARRAY_SIZE(enb->supported_ta_list)) {
-                ogs_error("OVERFLOW ENB->num_of_supported_ta_list "
-                        "[%d:%d:%d]",
-                        enb->num_of_supported_ta_list,
-                        OGS_MAX_NUM_OF_SUPPORTED_TA,
-                        (int)OGS_ARRAY_SIZE(enb->supported_ta_list));
-                break;
-            }
+        memcpy(enb->supported_ta_list, tai_list, num_of_tai * sizeof(*tai_list));
+        enb->num_of_supported_ta_list = num_of_tai;
 
-            if (tAC->size != sizeof(uint16_t)) {
-                ogs_error("Invalid tAC size = %d (expected %d)",
-                        (int)tAC->size, (int)sizeof(uint16_t));
-                group = S1AP_Cause_PR_misc;
-                cause = S1AP_CauseProtocol_semantic_error;
-
-                r = s1ap_send_s1_setup_failure(enb, group, cause);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
-                return;
-            }
-
-            if (pLMNidentity->size != sizeof(ogs_plmn_id_t)) {
-                ogs_error("Invalid pLMNidentity size = %d (expected %d)",
-                        (int)pLMNidentity->size, (int)sizeof(ogs_plmn_id_t));
-                group = S1AP_Cause_PR_misc;
-                cause = S1AP_CauseProtocol_semantic_error;
-
-                r = s1ap_send_s1_setup_failure(enb, group, cause);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
-                return;
-            }
-
-            memcpy(&enb->supported_ta_list[enb->num_of_supported_ta_list].tac,
-                    tAC->buf, sizeof(uint16_t));
-            enb->supported_ta_list[enb->num_of_supported_ta_list].tac =
-                be16toh(enb->supported_ta_list
-                        [enb->num_of_supported_ta_list].tac);
-            memcpy(&enb->supported_ta_list
-                        [enb->num_of_supported_ta_list].plmn_id,
-                    pLMNidentity->buf, sizeof(ogs_plmn_id_t));
-            ogs_debug("    PLMN_ID[MCC:%d MNC:%d] TAC[%d]",
-                ogs_plmn_id_mcc(&enb->supported_ta_list
-                    [enb->num_of_supported_ta_list].plmn_id),
-                ogs_plmn_id_mnc(&enb->supported_ta_list
-                    [enb->num_of_supported_ta_list].plmn_id),
-                enb->supported_ta_list[enb->num_of_supported_ta_list].tac);
-            enb->num_of_supported_ta_list++;
+        /* Capture the optional eNBname IE (PrintableString) into the eNB
+         * context.  Truncated to fit enb_name[] less the NUL.  Used by
+         * the /enb-info JSON dumper so external monitors can show a
+         * friendly identifier alongside the SCTP peer address. */
+        enb->enb_name[0] = '\0';
+        if (ENBname && ENBname->buf && ENBname->size > 0) {
+            size_t copy_len = (size_t)ENBname->size;
+            if (copy_len >= sizeof(enb->enb_name))
+                copy_len = sizeof(enb->enb_name) - 1;
+            memcpy(enb->enb_name, ENBname->buf, copy_len);
+            enb->enb_name[copy_len] = '\0';
         }
+
+        mme_enb_set_enb_id(enb, enb_id);
+        mme_enb_mark_setup_complete(enb);
+        r = s1ap_send_s1_setup_response(enb);
+    } else {
+        r = s1ap_send_s1_setup_failure(
+                enb, failure_group, failure_cause, diagnostics);
     }
-
-    if (maximum_number_of_enbs_is_reached()) {
-        ogs_warn("S1-Setup failure:");
-        ogs_warn("    Maximum number of eNBs reached");
-        group = S1AP_Cause_PR_misc;
-        cause = S1AP_CauseMisc_unspecified;
-
-        r = s1ap_send_s1_setup_failure(enb, group, cause);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    /*
-     * TS36.413
-     * Section 8.7.3.4 Abnormal Conditions
-     *
-     * If the eNB initiates the procedure by sending a S1 SETUP REQUEST
-     * message including the PLMN Identity IEs and none of the PLMNs
-     * provided by the eNB is identified by the MME, then the MME shall
-     * reject the eNB S1 Setup Request procedure with the appropriate cause
-     * value, e.g., “Unknown PLMN”.
-     */
-    if (enb_plmn_id_is_foreign(enb)) {
-        ogs_warn("S1-Setup failure:");
-        ogs_warn("    Global-ENB-ID PLMN-ID is foreign");
-        group = S1AP_Cause_PR_misc;
-        cause = S1AP_CauseMisc_unknown_PLMN;
-
-        r = s1ap_send_s1_setup_failure(enb, group, cause);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (!served_tai_is_found(enb)) {
-        ogs_warn("S1-Setup failure:");
-        ogs_warn("    Cannot find Served TAI. Check 'mme.tai' configuration");
-        group = S1AP_Cause_PR_misc;
-        cause = S1AP_CauseMisc_unknown_PLMN;
-
-        r = s1ap_send_s1_setup_failure(enb, group, cause);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    enb->state.s1_setup_success = true;
-    r = s1ap_send_s1_setup_response(enb);
     ogs_expect(r == OGS_OK);
     ogs_assert(r != OGS_ERROR);
 }
@@ -304,7 +356,9 @@ void s1ap_handle_s1_setup_request(mme_enb_t *enb, ogs_s1ap_message_t *message)
 void s1ap_handle_enb_configuration_update(
         mme_enb_t *enb, ogs_s1ap_message_t *message)
 {
-    int i, j, r;
+    int i, r;
+    S1AP_Cause_PR group = S1AP_Cause_PR_protocol;
+    long cause = S1AP_CauseProtocol_semantic_error;
 
     S1AP_InitiatingMessage_t *initiatingMessage = NULL;
     S1AP_ENBConfigurationUpdate_t *ENBConfigurationUpdate = NULL;
@@ -320,19 +374,19 @@ void s1ap_handle_enb_configuration_update(
     initiatingMessage = message->choice.initiatingMessage;
     ogs_assert(initiatingMessage);
     ENBConfigurationUpdate =
-        &initiatingMessage->value.choice.ENBConfigurationUpdate;
+        initiatingMessage->value.choice.ENBConfigurationUpdate;
     ogs_assert(ENBConfigurationUpdate);
 
     ogs_debug("ENBConfigurationUpdate");
 
-    for (i = 0; i < ENBConfigurationUpdate->protocolIEs.list.count; i++) {
-        ie = ENBConfigurationUpdate->protocolIEs.list.array[i];
+    for (i = 0; i < OGS_ASN_LIST_COUNT(ENBConfigurationUpdate->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(ENBConfigurationUpdate->protocolIEs, i);
         switch (ie->id) {
         case S1AP_ProtocolIE_ID_id_SupportedTAs:
-            SupportedTAs = &ie->value.choice.SupportedTAs;
+            SupportedTAs = ie->value.choice.SupportedTAs;
             break;
         case S1AP_ProtocolIE_ID_id_DefaultPagingDRX:
-            PagingDRX = &ie->value.choice.PagingDRX;
+            PagingDRX = ie->value.choice.PagingDRX;
             break;
         default:
             break;
@@ -341,81 +395,12 @@ void s1ap_handle_enb_configuration_update(
 
     /* Parse Supported TA */
     if (SupportedTAs) {
-        S1AP_Cause_PR group = S1AP_Cause_PR_NOTHING;
-        long cause = 0;
+        ogs_eps_tai_t tai_list[OGS_MAX_NUM_OF_SUPPORTED_TA];
+        int num_of_tai;
 
-        for (i = 0, enb->num_of_supported_ta_list = 0;
-                i < SupportedTAs->list.count &&
-                enb->num_of_supported_ta_list < OGS_MAX_NUM_OF_SUPPORTED_TA;
-                i++) {
-            S1AP_SupportedTAs_Item_t *SupportedTAs_Item = NULL;
-            S1AP_TAC_t *tAC = NULL;
-
-            SupportedTAs_Item =
-                (S1AP_SupportedTAs_Item_t *)SupportedTAs->list.array[i];
-            ogs_assert(SupportedTAs_Item);
-            tAC = &SupportedTAs_Item->tAC;
-            ogs_assert(tAC);
-
-            for (j = 0; j < SupportedTAs_Item->broadcastPLMNs.list.count; j++) {
-                S1AP_PLMNidentity_t *pLMNidentity = NULL;
-                pLMNidentity = (S1AP_PLMNidentity_t *)
-                    SupportedTAs_Item->broadcastPLMNs.list.array[j];
-                ogs_assert(pLMNidentity);
-
-                if (enb->num_of_supported_ta_list >=
-                        OGS_ARRAY_SIZE(enb->supported_ta_list)) {
-                    ogs_error("OVERFLOW ENB->num_of_supported_ta_list "
-                            "[%d:%d:%d]",
-                            enb->num_of_supported_ta_list,
-                            OGS_MAX_NUM_OF_SUPPORTED_TA,
-                            (int)OGS_ARRAY_SIZE(enb->supported_ta_list));
-                    break;
-                }
-
-                if (tAC->size != sizeof(uint16_t)) {
-                    ogs_error("Invalid tAC size = %d (expected %d)",
-                            (int)tAC->size, (int)sizeof(uint16_t));
-                    group = S1AP_Cause_PR_misc;
-                    cause = S1AP_CauseProtocol_semantic_error;
-
-                    r = s1ap_send_s1_setup_failure(enb, group, cause);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
-                    return;
-                }
-
-                if (pLMNidentity->size != sizeof(ogs_plmn_id_t)) {
-                    ogs_error("Invalid pLMNidentity size = %d (expected %d)",
-                            (int)pLMNidentity->size,
-                            (int)sizeof(ogs_plmn_id_t));
-                    group = S1AP_Cause_PR_misc;
-                    cause = S1AP_CauseProtocol_semantic_error;
-
-                    r = s1ap_send_s1_setup_failure(enb, group, cause);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
-                    return;
-                }
-
-                memcpy(&enb->supported_ta_list[
-                        enb->num_of_supported_ta_list].tac,
-                        tAC->buf, sizeof(uint16_t));
-                enb->supported_ta_list[enb->num_of_supported_ta_list].tac =
-                    be16toh(enb->supported_ta_list
-                            [enb->num_of_supported_ta_list].tac);
-                memcpy(&enb->supported_ta_list
-                            [enb->num_of_supported_ta_list].plmn_id,
-                        pLMNidentity->buf, sizeof(ogs_plmn_id_t));
-                ogs_debug("    PLMN_ID[MCC:%d MNC:%d] TAC[%d]",
-                    ogs_plmn_id_mcc(&enb->supported_ta_list
-                        [enb->num_of_supported_ta_list].plmn_id),
-                    ogs_plmn_id_mnc(&enb->supported_ta_list
-                        [enb->num_of_supported_ta_list].plmn_id),
-                    enb->supported_ta_list[enb->num_of_supported_ta_list].tac);
-                enb->num_of_supported_ta_list++;
-            }
-        }
+        num_of_tai = parse_supported_tas(SupportedTAs, tai_list);
+        if (num_of_tai < 0)
+            goto reject;
 
         /*
          * TS36.413
@@ -427,36 +412,38 @@ void s1ap_handle_enb_configuration_update(
          * reject the eNB S1 Setup Request procedure with the appropriate cause
          * value, e.g., “Unknown PLMN”.
          */
-        if (enb_plmn_id_is_foreign(enb)) {
-            ogs_warn("S1-Setup failure:");
-            ogs_warn("    Global-ENB-ID PLMN-ID is foreign");
+        if (enb_plmn_id_is_foreign(tai_list, num_of_tai)) {
+            ogs_warn("ENB-Configuration-Update failure: "
+                    "no advertised PLMN is served");
             group = S1AP_Cause_PR_misc;
             cause = S1AP_CauseMisc_unknown_PLMN;
-
-            r = s1ap_send_enb_configuration_update_failure(enb, group, cause);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-            return;
+            goto reject;
         }
 
-        if (!served_tai_is_found(enb)) {
-            ogs_warn("S1-Setup failure:");
-            ogs_warn("    Cannot find Served TAI. "
-                    "Check 'mme.tai' configuration");
+        if (!enb_has_served_tai(tai_list, num_of_tai)) {
+            ogs_warn("ENB-Configuration-Update failure: "
+                    "no advertised TAI matches mme.tai");
             group = S1AP_Cause_PR_misc;
             cause = S1AP_CauseMisc_unknown_PLMN;
-
-            r = s1ap_send_enb_configuration_update_failure(enb, group, cause);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-            return;
+            goto reject;
         }
+
+        /* A rejected update must preserve the previous Supported TAs. */
+        memcpy(enb->supported_ta_list, tai_list,
+                num_of_tai * sizeof(*tai_list));
+        enb->num_of_supported_ta_list = num_of_tai;
     }
 
     if (PagingDRX)
         ogs_debug("    PagingDRX[%ld]", *PagingDRX);
 
     r = s1ap_send_enb_configuration_update_ack(enb);
+    ogs_expect(r == OGS_OK);
+    ogs_assert(r != OGS_ERROR);
+    return;
+
+reject:
+    r = s1ap_send_enb_configuration_update_failure(enb, group, cause);
     ogs_expect(r == OGS_OK);
     ogs_assert(r != OGS_ERROR);
 }
@@ -481,35 +468,37 @@ void s1ap_handle_initial_ue_message(mme_enb_t *enb, ogs_s1ap_message_t *message)
     S1AP_CellIdentity_t *cell_ID = NULL;
 
     enb_ue_t *enb_ue = NULL;
-    mme_ue_t *mme_ue = NULL; 
+    mme_ue_t *mme_ue_from_stmsi = NULL;
+    bool enb_ue_new = false;
+
     ogs_assert(enb);
     ogs_assert(enb->sctp.sock);
 
     ogs_assert(message);
     initiatingMessage = message->choice.initiatingMessage;
     ogs_assert(initiatingMessage);
-    InitialUEMessage = &initiatingMessage->value.choice.InitialUEMessage;
+    InitialUEMessage = initiatingMessage->value.choice.InitialUEMessage;
     ogs_assert(InitialUEMessage);
 
     ogs_info("InitialUEMessage");
 
-    for (i = 0; i < InitialUEMessage->protocolIEs.list.count; i++) {
-        ie = InitialUEMessage->protocolIEs.list.array[i];
+    for (i = 0; i < OGS_ASN_LIST_COUNT(InitialUEMessage->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(InitialUEMessage->protocolIEs, i);
         switch (ie->id) {
         case S1AP_ProtocolIE_ID_id_eNB_UE_S1AP_ID:
-            ENB_UE_S1AP_ID = &ie->value.choice.ENB_UE_S1AP_ID;
+            ENB_UE_S1AP_ID = ie->value.choice.ENB_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_NAS_PDU:
-            NAS_PDU = &ie->value.choice.NAS_PDU;
+            NAS_PDU = ie->value.choice.NAS_PDU;
             break;
         case S1AP_ProtocolIE_ID_id_TAI:
-            TAI = &ie->value.choice.TAI;
+            TAI = ie->value.choice.TAI;
             break;
         case S1AP_ProtocolIE_ID_id_EUTRAN_CGI:
-            EUTRAN_CGI = &ie->value.choice.EUTRAN_CGI;
+            EUTRAN_CGI = ie->value.choice.EUTRAN_CGI;
             break;
         case S1AP_ProtocolIE_ID_id_S_TMSI:
-            S_TMSI = &ie->value.choice.S_TMSI;
+            S_TMSI = ie->value.choice.S_TMSI;
             break;
         default:
             break;
@@ -548,13 +537,18 @@ void s1ap_handle_initial_ue_message(mme_enb_t *enb, ogs_s1ap_message_t *message)
             ogs_assert(r != OGS_ERROR);
             return;
         }
+        /* This enb_ue was newly allocated by this InitialUEMessage.
+         * If a subsequent mandatory-IE validation fails below, it must be
+         * released before returning; otherwise a malformed InitialUEMessage
+         * can exhaust enb_ue_pool. An already-existing enb_ue (the 'else'
+         * branch) is NOT removed, so a legitimate active context is never
+         * torn down by a malformed/duplicated message. */
+        enb_ue_new = true;
 
         /* Find MME_UE if S_TMSI included */
         if (S_TMSI) {
             served_gummei_t *served_gummei = &mme_self()->served_gummei[0];
             ogs_nas_eps_guti_t nas_guti;
-           // mme_ue_t *mme_ue = NULL;
-
             memset(&nas_guti, 0, sizeof(ogs_nas_eps_guti_t));
 
             /* Use the first configured plmn_id and mme group id */
@@ -572,6 +566,7 @@ void s1ap_handle_initial_ue_message(mme_enb_t *enb, ogs_s1ap_message_t *message)
                         S1AP_CauseProtocol_semantic_error);
                 ogs_expect(r == OGS_OK);
                 ogs_assert(r != OGS_ERROR);
+                if (enb_ue_new) enb_ue_remove(enb_ue);
                 return;
             }
             memcpy(&nas_guti.mme_code, S_TMSI->mMEC.buf, S_TMSI->mMEC.size);
@@ -585,53 +580,27 @@ void s1ap_handle_initial_ue_message(mme_enb_t *enb, ogs_s1ap_message_t *message)
                         S1AP_CauseProtocol_semantic_error);
                 ogs_expect(r == OGS_OK);
                 ogs_assert(r != OGS_ERROR);
+                if (enb_ue_new) enb_ue_remove(enb_ue);
                 return;
             }
             memcpy(&nas_guti.m_tmsi, S_TMSI->m_TMSI.buf, S_TMSI->m_TMSI.size);
             nas_guti.m_tmsi = be32toh(nas_guti.m_tmsi);
 
-            mme_ue = mme_ue_find_by_guti(&nas_guti);
-            if (!mme_ue) {
+            mme_ue_from_stmsi = mme_ue_find_by_guti(&nas_guti);
+            if (!mme_ue_from_stmsi) {
                 ogs_info("Unknown UE by S_TMSI[G:%d,C:%d,M_TMSI:0x%x]",
                         nas_guti.mme_gid, nas_guti.mme_code, nas_guti.m_tmsi);
             } else {
                 ogs_info("    S_TMSI[G:%d,C:%d,M_TMSI:0x%x] IMSI:[%s]",
-                        mme_ue->current.guti.mme_gid,
-                        mme_ue->current.guti.mme_code,
-                        mme_ue->current.guti.m_tmsi,
-                        MME_UE_HAVE_IMSI(mme_ue)
-                            ? mme_ue->imsi_bcd : "Unknown");
-
-                /* If NAS(mme_ue_t) has already been associated with
-                 * older S1(enb_ue_t) context */
-                if (ECM_CONNECTED(mme_ue)) {
-    /*
-     * Issue #2786
-     *
-     * In cases where the UE sends an Integrity Un-Protected Attach
-     * Request or Service Request, there is an issue of sending
-     * a UEContextReleaseCommand for the OLD ENB Context.
-     *
-     * For example, if the UE switchs off and power-on after
-     * the first connection, the EPC sends a UEContextReleaseCommand.
-     *
-     * However, since there is no ENB context for this on the eNB,
-     * the eNB does not send a UEContextReleaseComplete,
-     * so the deletion of the ENB Context does not function properly.
-     *
-     * To solve this problem, the EPC has been modified to implicitly
-     * delete the ENB Context instead of sending a UEContextReleaseCommand.
-     */
-                    HOLDING_S1_CONTEXT(mme_ue);
-                }
-                enb_ue_associate_mme_ue(enb_ue, mme_ue);
-                ogs_debug("Mobile Reachable timer stopped for IMSI[%s]",
-                    mme_ue->imsi_bcd);
-                CLEAR_MME_UE_TIMER(mme_ue->t_mobile_reachable);
+                        mme_ue_from_stmsi->current.guti.mme_gid,
+                        mme_ue_from_stmsi->current.guti.mme_code,
+                        mme_ue_from_stmsi->current.guti.m_tmsi,
+                        MME_UE_HAVE_IMSI(mme_ue_from_stmsi)
+                            ? mme_ue_from_stmsi->imsi_bcd : "Unknown");
             }
         }
     } else {
-        mme_ue = mme_ue_find_by_id(enb_ue->mme_ue_id);
+        mme_ue_t *mme_ue = mme_ue_find_by_id(enb_ue->mme_ue_id);
         ogs_error("Known UE ENB_UE_S1AP_ID[%d] [%p:%p]",
                 (int)*ENB_UE_S1AP_ID, enb_ue, mme_ue);
         if (mme_ue) {
@@ -645,10 +614,15 @@ void s1ap_handle_initial_ue_message(mme_enb_t *enb, ogs_s1ap_message_t *message)
 
     if (!NAS_PDU) {
         ogs_error("No NAS_PDU");
-        r = s1ap_send_error_indication(enb, NULL, ENB_UE_S1AP_ID,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
+        /* TS 36.413 10.3.5: report the missing "reject" IE */
+        r = s1ap_send_error_indication_with_diagnostics(
+                enb, NULL, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error,
+                ogs_s1ap_build_criticality_diagnostics(
+                    initiatingMessage, S1AP_ProtocolIE_ID_id_NAS_PDU));
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
+        if (enb_ue_new) enb_ue_remove(enb_ue);
         return;
     }
 
@@ -658,6 +632,7 @@ void s1ap_handle_initial_ue_message(mme_enb_t *enb, ogs_s1ap_message_t *message)
                 S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
+        if (enb_ue_new) enb_ue_remove(enb_ue);
         return;
     }
 
@@ -667,6 +642,7 @@ void s1ap_handle_initial_ue_message(mme_enb_t *enb, ogs_s1ap_message_t *message)
                 S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
+        if (enb_ue_new) enb_ue_remove(enb_ue);
         return;
     }
 
@@ -681,6 +657,7 @@ void s1ap_handle_initial_ue_message(mme_enb_t *enb, ogs_s1ap_message_t *message)
                 S1AP_CauseProtocol_semantic_error);
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
+        if (enb_ue_new) enb_ue_remove(enb_ue);
         return;
     }
     tAC = &TAI->tAC;
@@ -693,6 +670,7 @@ void s1ap_handle_initial_ue_message(mme_enb_t *enb, ogs_s1ap_message_t *message)
                 S1AP_CauseProtocol_semantic_error);
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
+        if (enb_ue_new) enb_ue_remove(enb_ue);
         return;
     }
     memcpy(&enb_ue->saved.tai.plmn_id, pLMNidentity->buf,
@@ -711,6 +689,7 @@ void s1ap_handle_initial_ue_message(mme_enb_t *enb, ogs_s1ap_message_t *message)
                 S1AP_CauseProtocol_semantic_error);
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
+        if (enb_ue_new) enb_ue_remove(enb_ue);
         return;
     }
     cell_ID = &EUTRAN_CGI->cell_ID;
@@ -724,7 +703,49 @@ void s1ap_handle_initial_ue_message(mme_enb_t *enb, ogs_s1ap_message_t *message)
                 S1AP_CauseProtocol_semantic_error);
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
+        if (enb_ue_new) enb_ue_remove(enb_ue);
         return;
+    }
+
+    if (mme_ue_from_stmsi) {
+        if (mme_ue_from_stmsi->attach_session_delete_pending) {
+            /* Keep the authenticated Attach's serving S1 association. */
+            if (enb_ue_new) {
+                r = s1ap_send_ue_context_release_command(enb_ue,
+                        S1AP_Cause_PR_nas, S1AP_CauseNas_normal_release,
+                        S1AP_UE_CTX_REL_S1_CONTEXT_REMOVE, 0);
+                ogs_expect(r == OGS_OK);
+                ogs_assert(r != OGS_ERROR);
+            }
+            return;
+        }
+        /* If NAS(mme_ue_t) has already been associated with
+         * older S1(enb_ue_t) context */
+        if (ECM_CONNECTED(mme_ue_from_stmsi)) {
+/*
+ * Issue #2786
+ *
+ * In cases where the UE sends an Integrity Un-Protected Attach
+ * Request or Service Request, there is an issue of sending
+ * a UEContextReleaseCommand for the OLD ENB Context.
+ *
+ * For example, if the UE switchs off and power-on after
+ * the first connection, the EPC sends a UEContextReleaseCommand.
+ *
+ * However, since there is no ENB context for this on the eNB,
+ * the eNB does not send a UEContextReleaseComplete,
+ * so the deletion of the ENB Context does not function properly.
+ *
+ * To solve this problem, the EPC has been modified to implicitly
+ * delete the ENB Context instead of sending a UEContextReleaseCommand.
+ */
+            HOLDING_S1_CONTEXT(mme_ue_from_stmsi);
+        }
+
+        enb_ue_associate_mme_ue(enb_ue, mme_ue_from_stmsi);
+        ogs_debug("Mobile Reachable timer stopped for IMSI[%s]",
+                mme_ue_from_stmsi->imsi_bcd);
+        CLEAR_MME_UE_TIMER(mme_ue_from_stmsi->t_mobile_reachable);
     }
     memcpy(&enb_ue->saved.e_cgi.plmn_id, pLMNidentity->buf,
             sizeof(enb_ue->saved.e_cgi.plmn_id));
@@ -736,8 +757,10 @@ void s1ap_handle_initial_ue_message(mme_enb_t *enb, ogs_s1ap_message_t *message)
         enb_ue->enb_ue_s1ap_id, enb_ue->mme_ue_s1ap_id,
         enb_ue->saved.tai.tac, enb_ue->saved.e_cgi.cell_id);
 
-    ogs_expect(OGS_OK == s1ap_send_to_nas(
-                enb_ue, S1AP_ProcedureCode_id_initialUEMessage, NAS_PDU));
+    if (s1ap_send_to_nas(enb_ue,
+                S1AP_ProcedureCode_id_initialUEMessage, NAS_PDU) != OGS_OK) {
+        if (enb_ue_new) enb_ue_remove(enb_ue);
+    }
 }
 
 void s1ap_handle_uplink_nas_transport(
@@ -772,28 +795,28 @@ void s1ap_handle_uplink_nas_transport(
     ogs_assert(message);
     initiatingMessage = message->choice.initiatingMessage;
     ogs_assert(initiatingMessage);
-    UplinkNASTransport = &initiatingMessage->value.choice.UplinkNASTransport;
+    UplinkNASTransport = initiatingMessage->value.choice.UplinkNASTransport;
     ogs_assert(UplinkNASTransport);
 
     ogs_debug("UplinkNASTransport");
 
-    for (i = 0; i < UplinkNASTransport->protocolIEs.list.count; i++) {
-        ie = UplinkNASTransport->protocolIEs.list.array[i];
+    for (i = 0; i < OGS_ASN_LIST_COUNT(UplinkNASTransport->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(UplinkNASTransport->protocolIEs, i);
         switch (ie->id) {
         case S1AP_ProtocolIE_ID_id_MME_UE_S1AP_ID:
-            MME_UE_S1AP_ID = &ie->value.choice.MME_UE_S1AP_ID;
+            MME_UE_S1AP_ID = ie->value.choice.MME_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_eNB_UE_S1AP_ID:
-            ENB_UE_S1AP_ID = &ie->value.choice.ENB_UE_S1AP_ID;
+            ENB_UE_S1AP_ID = ie->value.choice.ENB_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_NAS_PDU:
-            NAS_PDU = &ie->value.choice.NAS_PDU;
+            NAS_PDU = ie->value.choice.NAS_PDU;
             break;
         case S1AP_ProtocolIE_ID_id_EUTRAN_CGI:
-            EUTRAN_CGI = &ie->value.choice.EUTRAN_CGI;
+            EUTRAN_CGI = ie->value.choice.EUTRAN_CGI;
             break;
         case S1AP_ProtocolIE_ID_id_TAI:
-            TAI = &ie->value.choice.TAI;
+            TAI = ie->value.choice.TAI;
             break;
         default:
             break;
@@ -803,47 +826,50 @@ void s1ap_handle_uplink_nas_transport(
     ogs_debug("    IP[%s] ENB_ID[%d]",
             OGS_ADDR(enb->sctp.addr, buf), enb->enb_id);
 
-    if (!ENB_UE_S1AP_ID) {
-        ogs_error("No ENB_UE_S1AP_ID");
-        r = s1ap_send_error_indication(enb, NULL, NULL,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (*ENB_UE_S1AP_ID > 0x00ffffff) {
-        ogs_error("Invalid ENB_UE_S1AP_ID [%lx]", *ENB_UE_S1AP_ID);
-        r = s1ap_send_error_indication(enb, NULL, NULL,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (!MME_UE_S1AP_ID) {
-        ogs_error("No MME_UE_S1AP_ID");
-        r = s1ap_send_error_indication(enb, NULL, ENB_UE_S1AP_ID,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    enb_ue = enb_ue_find_by_mme_ue_s1ap_id(*MME_UE_S1AP_ID);
+    enb_ue = s1ap_find_enb_ue_by_message_ue_ids(
+            enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID);
     if (!enb_ue) {
-        ogs_error("No eNB UE Context : MME_UE_S1AP_ID[%lld]",
-                (long long)*MME_UE_S1AP_ID);
-        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, NULL,
-                S1AP_Cause_PR_radioNetwork,
-                S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        ogs_error("%s: Failed to find eNB UE by S1AP UE IDs", __func__);
         return;
     }
 
     ogs_debug("    ENB_UE_S1AP_ID[%d] MME_UE_S1AP_ID[%d]",
             enb_ue->enb_ue_s1ap_id, enb_ue->mme_ue_s1ap_id);
+
+    /*
+     * Stale S1 context. Dominant trigger: HOLDING_S1_CONTEXT clears
+     * enb_ue->mme_ue_id when a newer S1-connection arrives for the same
+     * NAS UE (mme_ue); the held enb_ue stays in the pool until
+     * CLEAR_S1_CONTEXT sends UEContextReleaseCommand after authentication
+     * completes on the new connection (per TS 23.401 §5.3.4.4 / mirrors
+     * TS 23.502 §4.2.6 for 5G: "after successfully authenticating the
+     * UE, the [MME/AMF] releases the old NAS signalling connection").
+     *
+     * If the eNB sends a stale UplinkNASTransport on the held IDs during
+     * that window, send UEContextReleaseCommand here so the eNB can
+     * promptly release its end of the stale RAN context. We do NOT
+     * forward the held NAS message to the NAS layer - the UE has
+     * abandoned this radio link, and replaying an old NAS message
+     * through the EMM state machine could re-associate the held enb_ue
+     * with the live mme_ue and cause responses to be sent on the wrong
+     * S1 connection. The t_s1_holding timer guarantees local cleanup
+     * even if the eNB does not respond.
+     *
+     * Mirrors the AMF NGAP handling in ngap_handle_uplink_nas_transport().
+     */
+    mme_ue = mme_ue_find_by_id(enb_ue->mme_ue_id);
+    if (!mme_ue) {
+        ogs_error("UplinkNASTransport on stale S1 context "
+                "[MME_UE_S1AP_ID:%d] - sending UEContextReleaseCommand",
+                enb_ue->mme_ue_s1ap_id);
+        r = s1ap_send_ue_context_release_command(
+                enb_ue, S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unspecified,
+                S1AP_UE_CTX_REL_S1_CONTEXT_REMOVE, 0);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
 
     if (!NAS_PDU) {
         ogs_error("No NAS_PDU");
@@ -969,15 +995,10 @@ void s1ap_handle_uplink_nas_transport(
         enb_ue->enb_ue_s1ap_id, enb_ue->mme_ue_s1ap_id,
         enb_ue->saved.tai.tac, enb_ue->saved.e_cgi.cell_id);
 
-    /* Copy Stream-No/TAI/ECGI from enb_ue */
-    mme_ue = mme_ue_find_by_id(enb_ue->mme_ue_id);
-    if (mme_ue) {
-        memcpy(&mme_ue->tai, &enb_ue->saved.tai, sizeof(ogs_eps_tai_t));
-        memcpy(&mme_ue->e_cgi, &enb_ue->saved.e_cgi, sizeof(ogs_e_cgi_t));
-        mme_ue->ue_location_timestamp = ogs_time_now();
-    } else {
-        ogs_error("No UE Context in UplinkNASTransport");
-    }
+    /* Copy Stream-No/TAI/ECGI from enb_ue (mme_ue checked at function entry) */
+    memcpy(&mme_ue->tai, &enb_ue->saved.tai, sizeof(ogs_eps_tai_t));
+    memcpy(&mme_ue->e_cgi, &enb_ue->saved.e_cgi, sizeof(ogs_e_cgi_t));
+    mme_ue->ue_location_timestamp = ogs_time_now();
 
     ogs_expect(OGS_OK == s1ap_send_to_nas(
                 enb_ue, S1AP_ProcedureCode_id_uplinkNASTransport, NAS_PDU));
@@ -987,7 +1008,7 @@ void s1ap_handle_ue_capability_info_indication(
         mme_enb_t *enb, ogs_s1ap_message_t *message)
 {
     char buf[OGS_ADDRSTRLEN];
-    int i, r;
+    int i;
 
     S1AP_InitiatingMessage_t *initiatingMessage = NULL;
     S1AP_UECapabilityInfoIndication_t *UECapabilityInfoIndication = NULL;
@@ -1007,22 +1028,22 @@ void s1ap_handle_ue_capability_info_indication(
     initiatingMessage = message->choice.initiatingMessage;
     ogs_assert(initiatingMessage);
     UECapabilityInfoIndication =
-        &initiatingMessage->value.choice.UECapabilityInfoIndication;
+        initiatingMessage->value.choice.UECapabilityInfoIndication;
     ogs_assert(UECapabilityInfoIndication);
 
     ogs_debug("UECapabilityInfoIndication");
 
-    for (i = 0; i < UECapabilityInfoIndication->protocolIEs.list.count; i++) {
-        ie = UECapabilityInfoIndication->protocolIEs.list.array[i];
+    for (i = 0; i < OGS_ASN_LIST_COUNT(UECapabilityInfoIndication->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(UECapabilityInfoIndication->protocolIEs, i);
         switch (ie->id) {
         case S1AP_ProtocolIE_ID_id_MME_UE_S1AP_ID:
-            MME_UE_S1AP_ID = &ie->value.choice.MME_UE_S1AP_ID;
+            MME_UE_S1AP_ID = ie->value.choice.MME_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_eNB_UE_S1AP_ID:
-            ENB_UE_S1AP_ID = &ie->value.choice.ENB_UE_S1AP_ID;
+            ENB_UE_S1AP_ID = ie->value.choice.ENB_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_UERadioCapability:
-            UERadioCapability = &ie->value.choice.UERadioCapability;
+            UERadioCapability = ie->value.choice.UERadioCapability;
             break;
         default:
             break;
@@ -1032,42 +1053,10 @@ void s1ap_handle_ue_capability_info_indication(
     ogs_debug("    IP[%s] ENB_ID[%d]",
             OGS_ADDR(enb->sctp.addr, buf), enb->enb_id);
 
-    if (!ENB_UE_S1AP_ID) {
-        ogs_error("No ENB_UE_S1AP_ID");
-        r = s1ap_send_error_indication(enb, NULL, NULL,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (*ENB_UE_S1AP_ID > 0x00ffffff) {
-        ogs_error("Invalid ENB_UE_S1AP_ID [%lx]", *ENB_UE_S1AP_ID);
-        r = s1ap_send_error_indication(enb, NULL, NULL,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (!MME_UE_S1AP_ID) {
-        ogs_error("No MME_UE_S1AP_ID");
-        r = s1ap_send_error_indication(enb, NULL, ENB_UE_S1AP_ID,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    enb_ue = enb_ue_find_by_mme_ue_s1ap_id(*MME_UE_S1AP_ID);
+    enb_ue = s1ap_find_enb_ue_by_message_ue_ids(
+            enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID);
     if (!enb_ue) {
-        ogs_error("No eNB UE Context : MME_UE_S1AP_ID[%lld]",
-                (long long)*MME_UE_S1AP_ID);
-        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, NULL,
-                S1AP_Cause_PR_radioNetwork,
-                S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        ogs_error("%s: Failed to find eNB UE by S1AP UE IDs", __func__);
         return;
     }
 
@@ -1076,9 +1065,40 @@ void s1ap_handle_ue_capability_info_indication(
 
     mme_ue = mme_ue_find_by_id(enb_ue->mme_ue_id);
     if (mme_ue) {
-        ogs_assert(UERadioCapability);
+        /*
+         * TS 36.413 9.1.10: UE Radio Capability is mandatory but its
+         * Assigned Criticality is "ignore".  10.3.5 says a missing IE of
+         * that criticality is ignored and the procedure continues, so the
+         * indication is dropped without an ERROR INDICATION.
+         */
+        if (!UERadioCapability) {
+            ogs_error("No UERadioCapability IE; ignoring the indication");
+            return;
+        }
         OGS_ASN_STORE_DATA(&mme_ue->ueRadioCapability, UERadioCapability);
     }
+}
+
+typedef struct enb_s1u_endpoint_s {
+    mme_bearer_t *bearer;
+    uint32_t teid;
+    ogs_ip_t ip;
+} enb_s1u_endpoint_t;
+
+static void apply_enb_s1u_endpoint(
+        mme_ue_t *mme_ue, const enb_s1u_endpoint_t *endpoint)
+{
+    mme_bearer_t *bearer = endpoint->bearer;
+
+    bearer->enb_s1u_teid = endpoint->teid;
+    bearer->enb_s1u_ip = endpoint->ip;
+
+    ogs_debug("UE[%s] EBI[%d] Update enb_s1u_teid = 0x%x",
+            mme_ue->imsi_bcd, bearer->ebi, bearer->enb_s1u_teid);
+    ogs_debug("    IPv4(%d): 0x%x",
+            bearer->enb_s1u_ip.ipv4, bearer->enb_s1u_ip.addr);
+    ogs_debug("    IPv6(%d):", bearer->enb_s1u_ip.ipv6);
+    ogs_log_hexdump(OGS_LOG_DEBUG, bearer->enb_s1u_ip.addr6, OGS_IPV6_LEN);
 }
 
 void s1ap_handle_initial_context_setup_response(
@@ -1093,7 +1113,7 @@ void s1ap_handle_initial_context_setup_response(
     S1AP_InitialContextSetupResponseIEs_t *ie = NULL;
     S1AP_MME_UE_S1AP_ID_t *MME_UE_S1AP_ID = NULL;
     S1AP_ENB_UE_S1AP_ID_t *ENB_UE_S1AP_ID = NULL;
-    S1AP_E_RABSetupListCtxtSURes_t *E_RABSetupListCtxtSURes = NULL;
+    struct S1AP_E_RABSetupListCtxtSURes *E_RABSetupListCtxtSURes = NULL;
 
     mme_ue_t *mme_ue = NULL;
     enb_ue_t *enb_ue = NULL;
@@ -1105,23 +1125,23 @@ void s1ap_handle_initial_context_setup_response(
     successfulOutcome = message->choice.successfulOutcome;
     ogs_assert(successfulOutcome);
     InitialContextSetupResponse =
-        &successfulOutcome->value.choice.InitialContextSetupResponse;
+        successfulOutcome->value.choice.InitialContextSetupResponse;
     ogs_assert(InitialContextSetupResponse);
 
     ogs_debug("InitialContextSetupResponse");
 
-    for (i = 0; i < InitialContextSetupResponse->protocolIEs.list.count; i++) {
-        ie = InitialContextSetupResponse->protocolIEs.list.array[i];
+    for (i = 0; i < OGS_ASN_LIST_COUNT(InitialContextSetupResponse->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(InitialContextSetupResponse->protocolIEs, i);
         switch (ie->id) {
         case S1AP_ProtocolIE_ID_id_MME_UE_S1AP_ID:
-            MME_UE_S1AP_ID = &ie->value.choice.MME_UE_S1AP_ID;
+            MME_UE_S1AP_ID = ie->value.choice.MME_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_eNB_UE_S1AP_ID:
-            ENB_UE_S1AP_ID = &ie->value.choice.ENB_UE_S1AP_ID;
+            ENB_UE_S1AP_ID = ie->value.choice.ENB_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_E_RABSetupListCtxtSURes:
             E_RABSetupListCtxtSURes =
-                &ie->value.choice.E_RABSetupListCtxtSURes;
+                ie->value.choice.E_RABSetupListCtxtSURes;
             break;
         default:
             break;
@@ -1131,42 +1151,10 @@ void s1ap_handle_initial_context_setup_response(
     ogs_debug("    IP[%s] ENB_ID[%d]",
             OGS_ADDR(enb->sctp.addr, buf), enb->enb_id);
 
-    if (!ENB_UE_S1AP_ID) {
-        ogs_error("No ENB_UE_S1AP_ID");
-        r = s1ap_send_error_indication(enb, NULL, NULL,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (*ENB_UE_S1AP_ID > 0x00ffffff) {
-        ogs_error("Invalid ENB_UE_S1AP_ID [%lx]", *ENB_UE_S1AP_ID);
-        r = s1ap_send_error_indication(enb, NULL, NULL,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (!MME_UE_S1AP_ID) {
-        ogs_error("No MME_UE_S1AP_ID");
-        r = s1ap_send_error_indication(enb, NULL, ENB_UE_S1AP_ID,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    enb_ue = enb_ue_find_by_mme_ue_s1ap_id(*MME_UE_S1AP_ID);
+    enb_ue = s1ap_find_enb_ue_by_message_ue_ids(
+            enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID);
     if (!enb_ue) {
-        ogs_error("No eNB UE Context : MME_UE_S1AP_ID[%lld]",
-                (long long)*MME_UE_S1AP_ID);
-        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, NULL,
-                S1AP_Cause_PR_radioNetwork,
-                S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        ogs_error("%s: Failed to find eNB UE by S1AP UE IDs", __func__);
         return;
     }
 
@@ -1175,23 +1163,59 @@ void s1ap_handle_initial_context_setup_response(
 
     mme_ue = mme_ue_find_by_id(enb_ue->mme_ue_id);
     if (!mme_ue) {
-        ogs_error("No UE(mme-ue) context");
+        /*
+         * Stale S1 context - see s1ap_handle_uplink_nas_transport()
+         * for the rationale. Send UEContextReleaseCommand so the eNB
+         * cleans up its end of the stale RAN context.
+         */
+        ogs_error("InitialContextSetupResponse on stale S1 context "
+                "[MME_UE_S1AP_ID:%d] - sending UEContextReleaseCommand",
+                enb_ue->mme_ue_s1ap_id);
+        r = s1ap_send_ue_context_release_command(
+                enb_ue, S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unspecified,
+                S1AP_UE_CTX_REL_S1_CONTEXT_REMOVE, 0);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+
+    if (!ENB_UE_IS_SERVING(mme_ue, enb_ue)) {
+        ogs_error("InitialContextSetupResponse on non-serving S1 context "
+                "[MME_UE_S1AP_ID:%d] [enb_ue:%d serving:%d rel_action:%d]",
+                enb_ue->mme_ue_s1ap_id,
+                enb_ue->id, mme_ue->enb_ue_id, enb_ue->ue_ctx_rel_action);
+        r = s1ap_send_error_indication1(enb_ue,
+                S1AP_Cause_PR_protocol,
+                S1AP_CauseProtocol_message_not_compatible_with_receiver_state);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
         return;
     }
 
     if (E_RABSetupListCtxtSURes) {
         int uli_presence = 0;
+        enb_s1u_endpoint_t endpoints[S1AP_maxnoofE_RABs];
+        int num_endpoints;
 
-        ogs_list_init(&mme_ue->bearer_to_modify_list);
+        /* A rejected list must leave the current bearer endpoints intact. */
+        num_endpoints = OGS_ASN_LIST_COUNT(E_RABSetupListCtxtSURes);
+        if (num_endpoints > (int)OGS_ARRAY_SIZE(endpoints)) {
+            ogs_error("Too many E-RAB items [%d]", num_endpoints);
+            r = s1ap_send_error_indication2(mme_ue,
+                    S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
+            ogs_expect(r == OGS_OK);
+            ogs_assert(r != OGS_ERROR);
+            return;
+        }
 
-        for (i = 0; i < E_RABSetupListCtxtSURes->list.count; i++) {
+        for (i = 0; i < num_endpoints; i++) {
             S1AP_E_RABSetupItemCtxtSUResIEs_t *item = NULL;
             S1AP_E_RABSetupItemCtxtSURes_t *e_rab = NULL;
 
             mme_bearer_t *bearer = NULL;
 
-            item = (S1AP_E_RABSetupItemCtxtSUResIEs_t *)
-                E_RABSetupListCtxtSURes->list.array[i];
+            item = OGS_ASN_LIST_GET(E_RABSetupListCtxtSURes, i);
             if (!item) {
                 ogs_error("No S1AP_E_RABSetupItemCtxtSUResIEs_t");
                 r = s1ap_send_error_indication2(mme_ue,
@@ -1201,7 +1225,7 @@ void s1ap_handle_initial_context_setup_response(
                 return;
             }
 
-            e_rab = &item->value.choice.E_RABSetupItemCtxtSURes;
+            e_rab = item->value.choice.E_RABSetupItemCtxtSURes;
             if (!e_rab) {
                 ogs_error("No E_RABSetupItemCtxtSURes");
                 r = s1ap_send_error_indication2(mme_ue,
@@ -1222,10 +1246,10 @@ void s1ap_handle_initial_context_setup_response(
                 return;
             }
 
-            if (e_rab->gTP_TEID.size != sizeof(bearer->enb_s1u_teid)) {
+            if (e_rab->gTP_TEID.size != sizeof(endpoints[i].teid)) {
                 ogs_error("Invalid e_rab->gTP_TEID.size = %d (expected %d)",
                         (int)e_rab->gTP_TEID.size,
-                        (int)sizeof(bearer->enb_s1u_teid));
+                        (int)sizeof(endpoints[i].teid));
                 r = s1ap_send_error_indication2(mme_ue,
                         S1AP_Cause_PR_protocol,
                         S1AP_CauseProtocol_semantic_error);
@@ -1233,15 +1257,9 @@ void s1ap_handle_initial_context_setup_response(
                 ogs_assert(r != OGS_ERROR);
                 return;
             }
-            memcpy(&bearer->enb_s1u_teid, e_rab->gTP_TEID.buf,
-                    sizeof(bearer->enb_s1u_teid));
-            bearer->enb_s1u_teid = be32toh(bearer->enb_s1u_teid);
-
-            ogs_debug("UE[%s] EBI[%d] Update enb_s1u_teid = 0x%x",
-                    mme_ue->imsi_bcd, bearer->ebi, bearer->enb_s1u_teid);
 
             rv = ogs_asn_BIT_STRING_to_ip(
-                    &e_rab->transportLayerAddress, &bearer->enb_s1u_ip);
+                    &e_rab->transportLayerAddress, &endpoints[i].ip);
             if (rv != OGS_OK) {
                 ogs_error("No transportLayerAddress [%d]",
                         (int)e_rab->e_RAB_ID);
@@ -1253,14 +1271,21 @@ void s1ap_handle_initial_context_setup_response(
                 return;
             }
 
+            endpoints[i].bearer = bearer;
+            memcpy(&endpoints[i].teid, e_rab->gTP_TEID.buf,
+                    sizeof(endpoints[i].teid));
+            endpoints[i].teid = be32toh(endpoints[i].teid);
+
             ogs_log_hexdump(OGS_LOG_DEBUG,
                     e_rab->transportLayerAddress.buf,
                     e_rab->transportLayerAddress.size);
-            ogs_debug("    IPv4(%d): 0x%x",
-                    bearer->enb_s1u_ip.ipv4, bearer->enb_s1u_ip.addr);
-            ogs_debug("    IPv6(%d):", bearer->enb_s1u_ip.ipv6);
-            ogs_log_hexdump(OGS_LOG_DEBUG,
-                    bearer->enb_s1u_ip.addr6, OGS_IPV6_LEN);
+        }
+
+        ogs_list_init(&mme_ue->bearer_to_modify_list);
+        for (i = 0; i < num_endpoints; i++) {
+            mme_bearer_t *bearer = endpoints[i].bearer;
+
+            apply_enb_s1u_endpoint(mme_ue, &endpoints[i]);
 
             if (OGS_FSM_CHECK(&bearer->sm, esm_state_active)) {
                 ogs_debug("    NAS_EPS Type[%d]", mme_ue->nas_eps.type);
@@ -1275,7 +1300,7 @@ void s1ap_handle_initial_context_setup_response(
                             &mme_ue->bearer_to_modify_list,
                             &bearer->to_modify_node);
                 else
-                    ogs_warn("Bearer [%d] Duplicated", (int)e_rab->e_RAB_ID);
+                    ogs_warn("Bearer [%d] Duplicated", bearer->ebi);
             }
         }
 
@@ -1307,7 +1332,7 @@ void s1ap_handle_initial_context_setup_response(
                         mme_ue->imsi_bcd, pending_bearer->ebi);
 
                 r = nas_eps_send_deactivate_bearer_context_request(
-                        pending_bearer);
+                        pending_bearer, mme_ue->paging.esm_cause);
                 if (r != OGS_OK)
                     ogs_error("[%s] Failed to retry bearer deactivation "
                             "[EBI:%d]", mme_ue->imsi_bcd,
@@ -1344,22 +1369,22 @@ void s1ap_handle_initial_context_setup_failure(
     unsuccessfulOutcome = message->choice.unsuccessfulOutcome;
     ogs_assert(unsuccessfulOutcome);
     InitialContextSetupFailure =
-        &unsuccessfulOutcome->value.choice.InitialContextSetupFailure;
+        unsuccessfulOutcome->value.choice.InitialContextSetupFailure;
     ogs_assert(InitialContextSetupFailure);
 
     ogs_debug("InitialContextSetupFailure");
 
-    for (i = 0; i < InitialContextSetupFailure->protocolIEs.list.count; i++) {
-        ie = InitialContextSetupFailure->protocolIEs.list.array[i];
+    for (i = 0; i < OGS_ASN_LIST_COUNT(InitialContextSetupFailure->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(InitialContextSetupFailure->protocolIEs, i);
         switch (ie->id) {
         case S1AP_ProtocolIE_ID_id_MME_UE_S1AP_ID:
-            MME_UE_S1AP_ID = &ie->value.choice.MME_UE_S1AP_ID;
+            MME_UE_S1AP_ID = ie->value.choice.MME_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_eNB_UE_S1AP_ID:
-            ENB_UE_S1AP_ID = &ie->value.choice.ENB_UE_S1AP_ID;
+            ENB_UE_S1AP_ID = ie->value.choice.ENB_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_Cause:
-            Cause = &ie->value.choice.Cause;
+            Cause = ie->value.choice.Cause;
             break;
         default:
             break;
@@ -1369,42 +1394,10 @@ void s1ap_handle_initial_context_setup_failure(
     ogs_debug("    IP[%s] ENB_ID[%d]",
             OGS_ADDR(enb->sctp.addr, buf), enb->enb_id);
 
-    if (!ENB_UE_S1AP_ID) {
-        ogs_error("No ENB_UE_S1AP_ID");
-        r = s1ap_send_error_indication(enb, NULL, NULL,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (*ENB_UE_S1AP_ID > 0x00ffffff) {
-        ogs_error("Invalid ENB_UE_S1AP_ID [%lx]", *ENB_UE_S1AP_ID);
-        r = s1ap_send_error_indication(enb, NULL, NULL,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (!MME_UE_S1AP_ID) {
-        ogs_error("No MME_UE_S1AP_ID");
-        r = s1ap_send_error_indication(enb, NULL, ENB_UE_S1AP_ID,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    enb_ue = enb_ue_find_by_mme_ue_s1ap_id(*MME_UE_S1AP_ID);
+    enb_ue = s1ap_find_enb_ue_by_message_ue_ids(
+            enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID);
     if (!enb_ue) {
-        ogs_error("No eNB UE Context : MME_UE_S1AP_ID[%lld]",
-                (long long)*MME_UE_S1AP_ID);
-        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, NULL,
-                S1AP_Cause_PR_radioNetwork,
-                S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        ogs_error("%s: Failed to find eNB UE by S1AP UE IDs", __func__);
         return;
     }
 
@@ -1473,20 +1466,20 @@ void s1ap_handle_ue_context_modification_response(
     successfulOutcome = message->choice.successfulOutcome;
     ogs_assert(successfulOutcome);
     UEContextModificationResponse =
-        &successfulOutcome->value.choice.UEContextModificationResponse;
+        successfulOutcome->value.choice.UEContextModificationResponse;
     ogs_assert(UEContextModificationResponse);
 
     ogs_debug("UEContextModificationResponse");
 
     for (i = 0;
-            i < UEContextModificationResponse->protocolIEs.list.count; i++) {
-        ie = UEContextModificationResponse->protocolIEs.list.array[i];
+            i < OGS_ASN_LIST_COUNT(UEContextModificationResponse->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(UEContextModificationResponse->protocolIEs, i);
         switch (ie->id) {
         case S1AP_ProtocolIE_ID_id_MME_UE_S1AP_ID:
-            MME_UE_S1AP_ID = &ie->value.choice.MME_UE_S1AP_ID;
+            MME_UE_S1AP_ID = ie->value.choice.MME_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_eNB_UE_S1AP_ID:
-            ENB_UE_S1AP_ID = &ie->value.choice.ENB_UE_S1AP_ID;
+            ENB_UE_S1AP_ID = ie->value.choice.ENB_UE_S1AP_ID;
             break;
         default:
             break;
@@ -1496,42 +1489,10 @@ void s1ap_handle_ue_context_modification_response(
     ogs_debug("    IP[%s] ENB_ID[%d]",
             OGS_ADDR(enb->sctp.addr, buf), enb->enb_id);
 
-    if (!ENB_UE_S1AP_ID) {
-        ogs_error("No ENB_UE_S1AP_ID");
-        r = s1ap_send_error_indication(enb, NULL, NULL,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (*ENB_UE_S1AP_ID > 0x00ffffff) {
-        ogs_error("Invalid ENB_UE_S1AP_ID [%lx]", *ENB_UE_S1AP_ID);
-        r = s1ap_send_error_indication(enb, NULL, NULL,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (!MME_UE_S1AP_ID) {
-        ogs_error("No MME_UE_S1AP_ID");
-        r = s1ap_send_error_indication(enb, NULL, ENB_UE_S1AP_ID,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    enb_ue = enb_ue_find_by_mme_ue_s1ap_id(*MME_UE_S1AP_ID);
+    enb_ue = s1ap_find_enb_ue_by_message_ue_ids(
+            enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID);
     if (!enb_ue) {
-        ogs_error("No eNB UE Context : MME_UE_S1AP_ID[%lld]",
-                (long long)*MME_UE_S1AP_ID);
-        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, NULL,
-                S1AP_Cause_PR_radioNetwork,
-                S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        ogs_error("%s: Failed to find eNB UE by S1AP UE IDs", __func__);
         return;
     }
 
@@ -1540,7 +1501,20 @@ void s1ap_handle_ue_context_modification_response(
 
     mme_ue = mme_ue_find_by_id(enb_ue->mme_ue_id);
     if (!mme_ue) {
-        ogs_error("No UE(mme-ue) context");
+        /*
+         * Stale S1 context - see s1ap_handle_uplink_nas_transport()
+         * for the rationale. Send UEContextReleaseCommand so the eNB
+         * cleans up its end of the stale RAN context.
+         */
+        ogs_error("UEContextModificationResponse on stale S1 context "
+                "[MME_UE_S1AP_ID:%d] - sending UEContextReleaseCommand",
+                enb_ue->mme_ue_s1ap_id);
+        r = s1ap_send_ue_context_release_command(
+                enb_ue, S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unspecified,
+                S1AP_UE_CTX_REL_S1_CONTEXT_REMOVE, 0);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
         return;
     }
 
@@ -1571,22 +1545,22 @@ void s1ap_handle_ue_context_modification_failure(
     unsuccessfulOutcome = message->choice.unsuccessfulOutcome;
     ogs_assert(unsuccessfulOutcome);
     UEContextModificationFailure =
-        &unsuccessfulOutcome->value.choice.UEContextModificationFailure;
+        unsuccessfulOutcome->value.choice.UEContextModificationFailure;
     ogs_assert(UEContextModificationFailure);
 
     ogs_warn("UEContextModificationFailure");
 
-    for (i = 0; i < UEContextModificationFailure->protocolIEs.list.count; i++) {
-        ie = UEContextModificationFailure->protocolIEs.list.array[i];
+    for (i = 0; i < OGS_ASN_LIST_COUNT(UEContextModificationFailure->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(UEContextModificationFailure->protocolIEs, i);
         switch (ie->id) {
         case S1AP_ProtocolIE_ID_id_MME_UE_S1AP_ID:
-            MME_UE_S1AP_ID = &ie->value.choice.MME_UE_S1AP_ID;
+            MME_UE_S1AP_ID = ie->value.choice.MME_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_eNB_UE_S1AP_ID:
-            ENB_UE_S1AP_ID = &ie->value.choice.ENB_UE_S1AP_ID;
+            ENB_UE_S1AP_ID = ie->value.choice.ENB_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_Cause:
-            Cause = &ie->value.choice.Cause;
+            Cause = ie->value.choice.Cause;
             break;
         default:
             break;
@@ -1596,42 +1570,10 @@ void s1ap_handle_ue_context_modification_failure(
     ogs_debug("    IP[%s] ENB_ID[%d]",
             OGS_ADDR(enb->sctp.addr, buf), enb->enb_id);
 
-    if (!ENB_UE_S1AP_ID) {
-        ogs_error("No ENB_UE_S1AP_ID");
-        r = s1ap_send_error_indication(enb, NULL, NULL,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (*ENB_UE_S1AP_ID > 0x00ffffff) {
-        ogs_error("Invalid ENB_UE_S1AP_ID [%lx]", *ENB_UE_S1AP_ID);
-        r = s1ap_send_error_indication(enb, NULL, NULL,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (!MME_UE_S1AP_ID) {
-        ogs_error("No MME_UE_S1AP_ID");
-        r = s1ap_send_error_indication(enb, NULL, ENB_UE_S1AP_ID,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    enb_ue = enb_ue_find_by_mme_ue_s1ap_id(*MME_UE_S1AP_ID);
+    enb_ue = s1ap_find_enb_ue_by_message_ue_ids(
+            enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID);
     if (!enb_ue) {
-        ogs_error("No eNB UE Context : MME_UE_S1AP_ID[%lld]",
-                (long long)*MME_UE_S1AP_ID);
-        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, NULL,
-                S1AP_Cause_PR_radioNetwork,
-                S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        ogs_error("%s: Failed to find eNB UE by S1AP UE IDs", __func__);
         return;
     }
 
@@ -1652,7 +1594,20 @@ void s1ap_handle_ue_context_modification_failure(
 
     mme_ue = mme_ue_find_by_id(enb_ue->mme_ue_id);
     if (!mme_ue) {
-        ogs_error("No UE(mme-ue) context");
+        /*
+         * Stale S1 context - see s1ap_handle_uplink_nas_transport()
+         * for the rationale. Send UEContextReleaseCommand so the eNB
+         * cleans up its end of the stale RAN context.
+         */
+        ogs_error("UEContextModificationFailure on stale S1 context "
+                "[MME_UE_S1AP_ID:%d] - sending UEContextReleaseCommand",
+                enb_ue->mme_ue_s1ap_id);
+        r = s1ap_send_ue_context_release_command(
+                enb_ue, S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unspecified,
+                S1AP_UE_CTX_REL_S1_CONTEXT_REMOVE, 0);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
         return;
     }
     CLEAR_SERVICE_INDICATOR(mme_ue);
@@ -1689,31 +1644,31 @@ void s1ap_handle_e_rab_setup_response(
     ogs_assert(message);
     successfulOutcome = message->choice.successfulOutcome;
     ogs_assert(successfulOutcome);
-    E_RABSetupResponse = &successfulOutcome->value.choice.E_RABSetupResponse;
+    E_RABSetupResponse = successfulOutcome->value.choice.E_RABSetupResponse;
     ogs_assert(E_RABSetupResponse);
 
     ogs_debug("E-RABSetupResponse");
 
-    for (i = 0; i < E_RABSetupResponse->protocolIEs.list.count; i++) {
-        ie = E_RABSetupResponse->protocolIEs.list.array[i];
+    for (i = 0; i < OGS_ASN_LIST_COUNT(E_RABSetupResponse->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(E_RABSetupResponse->protocolIEs, i);
         switch (ie->id) {
         case S1AP_ProtocolIE_ID_id_MME_UE_S1AP_ID:
-            MME_UE_S1AP_ID = &ie->value.choice.MME_UE_S1AP_ID;
+            MME_UE_S1AP_ID = ie->value.choice.MME_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_eNB_UE_S1AP_ID:
-            ENB_UE_S1AP_ID = &ie->value.choice.ENB_UE_S1AP_ID;
+            ENB_UE_S1AP_ID = ie->value.choice.ENB_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_E_RABSetupListBearerSURes:
             E_RABSetupListBearerSURes =
-                &ie->value.choice.E_RABSetupListBearerSURes;
+                ie->value.choice.E_RABSetupListBearerSURes;
             break;
         case S1AP_ProtocolIE_ID_id_E_RABFailedToSetupListBearerSURes:
             E_RABFailedToSetupListBearerSURes =
-                &ie->value.choice.E_RABList;
+                ie->value.choice.E_RABList;
             break;
         case S1AP_ProtocolIE_ID_id_CriticalityDiagnostics:
             CriticalityDiagnostics =
-                &ie->value.choice.CriticalityDiagnostics;
+                ie->value.choice.CriticalityDiagnostics;
             break;
         default:
             break;
@@ -1723,42 +1678,10 @@ void s1ap_handle_e_rab_setup_response(
     ogs_debug("    IP[%s] ENB_ID[%d]",
             OGS_ADDR(enb->sctp.addr, buf), enb->enb_id);
 
-    if (!ENB_UE_S1AP_ID) {
-        ogs_error("No ENB_UE_S1AP_ID");
-        r = s1ap_send_error_indication(enb, NULL, NULL,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (*ENB_UE_S1AP_ID > 0x00ffffff) {
-        ogs_error("Invalid ENB_UE_S1AP_ID [%lx]", *ENB_UE_S1AP_ID);
-        r = s1ap_send_error_indication(enb, NULL, NULL,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (!MME_UE_S1AP_ID) {
-        ogs_error("No MME_UE_S1AP_ID");
-        r = s1ap_send_error_indication(enb, NULL, ENB_UE_S1AP_ID,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    enb_ue = enb_ue_find_by_mme_ue_s1ap_id(*MME_UE_S1AP_ID);
+    enb_ue = s1ap_find_enb_ue_by_message_ue_ids(
+            enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID);
     if (!enb_ue) {
-        ogs_error("No eNB UE Context : MME_UE_S1AP_ID[%lld]",
-                (long long)*MME_UE_S1AP_ID);
-        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, NULL,
-                S1AP_Cause_PR_radioNetwork,
-                S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        ogs_error("%s: Failed to find eNB UE by S1AP UE IDs", __func__);
         return;
     }
 
@@ -1767,17 +1690,43 @@ void s1ap_handle_e_rab_setup_response(
 
     mme_ue = mme_ue_find_by_id(enb_ue->mme_ue_id);
     if (!mme_ue) {
-        ogs_error("No UE(mme-ue) context");
+        /*
+         * Stale S1 context - see s1ap_handle_uplink_nas_transport()
+         * for the rationale. Send UEContextReleaseCommand so the eNB
+         * cleans up its end of the stale RAN context.
+         */
+        ogs_error("E-RABSetupResponse on stale S1 context "
+                "[MME_UE_S1AP_ID:%d] - sending UEContextReleaseCommand",
+                enb_ue->mme_ue_s1ap_id);
+        r = s1ap_send_ue_context_release_command(
+                enb_ue, S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unspecified,
+                S1AP_UE_CTX_REL_S1_CONTEXT_REMOVE, 0);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+
+    if (!ENB_UE_IS_SERVING(mme_ue, enb_ue)) {
+        ogs_error("E-RABSetupResponse on non-serving S1 context "
+                "[MME_UE_S1AP_ID:%d] [enb_ue:%d serving:%d rel_action:%d]",
+                enb_ue->mme_ue_s1ap_id,
+                enb_ue->id, mme_ue->enb_ue_id, enb_ue->ue_ctx_rel_action);
+        r = s1ap_send_error_indication1(enb_ue,
+                S1AP_Cause_PR_protocol,
+                S1AP_CauseProtocol_message_not_compatible_with_receiver_state);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
         return;
     }
 
     if (E_RABSetupListBearerSURes) {
-        for (i = 0; i < E_RABSetupListBearerSURes->list.count; i++) {
+        for (i = 0; i < OGS_ASN_LIST_COUNT(E_RABSetupListBearerSURes); i++) {
             S1AP_E_RABSetupItemBearerSUResIEs_t *item = NULL;
             S1AP_E_RABSetupItemBearerSURes_t *e_rab = NULL;
+            enb_s1u_endpoint_t endpoint;
 
-            item = (S1AP_E_RABSetupItemBearerSUResIEs_t *)
-                E_RABSetupListBearerSURes->list.array[i];
+            item = OGS_ASN_LIST_GET(E_RABSetupListBearerSURes, i);
             if (!item) {
                 ogs_error("No S1AP_E_RABSetupItemBearerSUResIEs_t");
                 r = s1ap_send_error_indication2(mme_ue,
@@ -1788,7 +1737,7 @@ void s1ap_handle_e_rab_setup_response(
                 return;
             }
 
-            e_rab = &item->value.choice.E_RABSetupItemBearerSURes;
+            e_rab = item->value.choice.E_RABSetupItemBearerSURes;
             if (!e_rab) {
                 ogs_error("No E_RABSetupItemBearerSURes");
                 r = s1ap_send_error_indication2(mme_ue,
@@ -1810,10 +1759,20 @@ void s1ap_handle_e_rab_setup_response(
                 return;
             }
 
-            if (e_rab->gTP_TEID.size != sizeof(bearer->enb_s1u_teid)) {
+            /*
+             * TS 36.413 8.2.1.2 and 10.4: the item answers an E-RAB SETUP
+             * REQUEST for this bearer. Without one, ignore it.
+             */
+            if (bearer->e_rab_setup_request_pending == false) {
+                ogs_error("No E-RABSetupRequest to answer [EBI:%d]",
+                        bearer->ebi);
+                continue;
+            }
+
+            if (e_rab->gTP_TEID.size != sizeof(endpoint.teid)) {
                 ogs_error("Invalid e_rab->gTP_TEID.size = %d (expected %d)",
                         (int)e_rab->gTP_TEID.size,
-                        (int)sizeof(bearer->enb_s1u_teid));
+                        (int)sizeof(endpoint.teid));
                 r = s1ap_send_error_indication2(mme_ue,
                         S1AP_Cause_PR_protocol,
                         S1AP_CauseProtocol_semantic_error);
@@ -1821,15 +1780,9 @@ void s1ap_handle_e_rab_setup_response(
                 ogs_assert(r != OGS_ERROR);
                 return;
             }
-            memcpy(&bearer->enb_s1u_teid, e_rab->gTP_TEID.buf,
-                    sizeof(bearer->enb_s1u_teid));
-            bearer->enb_s1u_teid = be32toh(bearer->enb_s1u_teid);
-
-            ogs_debug("UE[%s] EBI[%d] Update enb_s1u_teid = 0x%x",
-                    mme_ue->imsi_bcd, bearer->ebi, bearer->enb_s1u_teid);
 
             rv = ogs_asn_BIT_STRING_to_ip(
-                    &e_rab->transportLayerAddress, &bearer->enb_s1u_ip);
+                    &e_rab->transportLayerAddress, &endpoint.ip);
             if (rv != OGS_OK) {
                 ogs_error("No transportLayerAddress [%d]",
                         (int)e_rab->e_RAB_ID);
@@ -1841,14 +1794,17 @@ void s1ap_handle_e_rab_setup_response(
                 return;
             }
 
+            endpoint.bearer = bearer;
+            memcpy(&endpoint.teid, e_rab->gTP_TEID.buf,
+                    sizeof(endpoint.teid));
+            endpoint.teid = be32toh(endpoint.teid);
+
             ogs_log_hexdump(OGS_LOG_DEBUG,
                     e_rab->transportLayerAddress.buf,
                     e_rab->transportLayerAddress.size);
-            ogs_debug("    IPv4(%d): 0x%x",
-                    bearer->enb_s1u_ip.ipv4, bearer->enb_s1u_ip.addr);
-            ogs_debug("    IPv6(%d):", bearer->enb_s1u_ip.ipv6);
-            ogs_log_hexdump(OGS_LOG_DEBUG,
-                    bearer->enb_s1u_ip.addr6, OGS_IPV6_LEN);
+
+            apply_enb_s1u_endpoint(mme_ue, &endpoint);
+            bearer->e_rab_setup_request_pending = false;
 
             if (OGS_FSM_CHECK(&bearer->sm, esm_state_active)) {
                 linked_bearer = mme_linked_bearer(bearer);
@@ -1873,12 +1829,12 @@ void s1ap_handle_e_rab_setup_response(
 
     if (E_RABFailedToSetupListBearerSURes) {
         ogs_warn("E_RABFailedToSetupListBearerSURes");
-        for (i = 0; i < E_RABFailedToSetupListBearerSURes->list.count; i++) {
+        for (i = 0; i < OGS_ASN_LIST_COUNT(E_RABFailedToSetupListBearerSURes); i++) {
             S1AP_E_RABItemIEs_t *item = NULL;
             S1AP_E_RABItem_t *e_rab = NULL;
 
-            item = (S1AP_E_RABItemIEs_t *)
-                E_RABFailedToSetupListBearerSURes->list.array[i];
+            item =
+                OGS_ASN_LIST_GET(E_RABFailedToSetupListBearerSURes, i);
 
             if (!item) {
                 ogs_error("No S1AP_E_RABItemIEs_t");
@@ -1890,12 +1846,25 @@ void s1ap_handle_e_rab_setup_response(
                 return;
             }
 
-            e_rab = &item->value.choice.E_RABItem;
+            e_rab = item->value.choice.E_RABItem;
+
+            if (!e_rab) {
+                ogs_error("No E_RABItem");
+                r = s1ap_send_error_indication2(mme_ue,
+                        S1AP_Cause_PR_protocol,
+                        S1AP_CauseProtocol_semantic_error);
+                ogs_expect(r == OGS_OK);
+                ogs_assert(r != OGS_ERROR);
+                return;
+            }
 
             ogs_warn("RAB_ID: %x", (int)e_rab->e_RAB_ID);
-            ogs_warn("    Cause[Group:%d Cause:%d]",
-                (int)e_rab->cause.present,
-                (int)e_rab->cause.choice.radioNetwork);
+            if (e_rab->cause) {
+                ogs_warn("    Cause[Group:%d Cause:%d]",
+                    (int)e_rab->cause->present,
+                    (int)e_rab->cause->choice.radioNetwork);
+            } else
+                ogs_error("No Cause");
 
             bearer = mme_bearer_find_by_ue_ebi(mme_ue, e_rab->e_RAB_ID);
             if (!bearer) {
@@ -1907,6 +1876,13 @@ void s1ap_handle_e_rab_setup_response(
                 ogs_assert(r != OGS_ERROR);
                 return;
             }
+
+            if (bearer->e_rab_setup_request_pending == false) {
+                ogs_error("No E-RABSetupRequest to answer [EBI:%d]",
+                        bearer->ebi);
+                continue;
+            }
+            bearer->e_rab_setup_request_pending = false;
 
             linked_bearer = mme_linked_bearer(bearer);
             ogs_assert(linked_bearer);
@@ -1926,7 +1902,33 @@ void s1ap_handle_e_rab_setup_response(
                         OGS_GTP_DELETE_NO_ACTION));
                 ogs_warn("Delete Session Request");
             } else {
-                ogs_error("Not implemented : remove dedicated bearer");
+                /*
+                 * Radio failure cleanup for a dedicated bearer.
+                 *
+                 * The bearer context was created by
+                 * mme_s11_handle_create_bearer_request(), which allocated
+                 * an EPS Bearer Identity from the UE bitmap(EBI 5-15).
+                 *
+                 * If we leave it behind, both the bearer context and its
+                 * EBI are leaked -- the SGW never learns that the bearer
+                 * was not established, and every subsequent dedicated
+                 * bearer activation that fails on the radio side consumes
+                 * one more EBI. Once the bitmap is full, mme_bearer_add()
+                 * returns NULL in mme_s11_handle_create_bearer_request().
+                 *
+                 * So reject the pending Create Bearer Request and remove
+                 * the bearer context.
+                 */
+                ogs_warn("Remove dedicated bearer [EBI:%d]", bearer->ebi);
+
+                if (bearer->create.xact_id >= OGS_MIN_POOL_ID &&
+                    bearer->create.xact_id <= OGS_MAX_POOL_ID) {
+                    r = mme_gtp_send_create_bearer_response(
+                            bearer, OGS_GTP2_CAUSE_NO_RESOURCES_AVAILABLE);
+                    ogs_expect(r == OGS_OK);
+                }
+
+                mme_bearer_remove(bearer);
             }
         }
     }
@@ -1972,22 +1974,22 @@ void s1ap_handle_ue_context_release_request(
     initiatingMessage = message->choice.initiatingMessage;
     ogs_assert(initiatingMessage);
     UEContextReleaseRequest =
-        &initiatingMessage->value.choice.UEContextReleaseRequest;
+        initiatingMessage->value.choice.UEContextReleaseRequest;
     ogs_assert(UEContextReleaseRequest);
 
     ogs_debug("UEContextReleaseRequest");
 
-    for (i = 0; i < UEContextReleaseRequest->protocolIEs.list.count; i++) {
-        ie = UEContextReleaseRequest->protocolIEs.list.array[i];
+    for (i = 0; i < OGS_ASN_LIST_COUNT(UEContextReleaseRequest->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(UEContextReleaseRequest->protocolIEs, i);
         switch (ie->id) {
         case S1AP_ProtocolIE_ID_id_MME_UE_S1AP_ID:
-            MME_UE_S1AP_ID = &ie->value.choice.MME_UE_S1AP_ID;
+            MME_UE_S1AP_ID = ie->value.choice.MME_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_eNB_UE_S1AP_ID:
-            ENB_UE_S1AP_ID = &ie->value.choice.ENB_UE_S1AP_ID;
+            ENB_UE_S1AP_ID = ie->value.choice.ENB_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_Cause:
-            Cause = &ie->value.choice.Cause;
+            Cause = ie->value.choice.Cause;
             break;
         default:
             break;
@@ -1996,6 +1998,8 @@ void s1ap_handle_ue_context_release_request(
 
     ogs_debug("    IP[%s] ENB_ID[%d]",
             OGS_ADDR(enb->sctp.addr, buf), enb->enb_id);
+
+    /* Do not use s1ap_find_enb_ue_by_message_ue_ids() here. */
 
     if (!ENB_UE_S1AP_ID) {
         ogs_error("No ENB_UE_S1AP_ID");
@@ -2023,10 +2027,45 @@ void s1ap_handle_ue_context_release_request(
         ogs_assert(r != OGS_ERROR);
         return;
     }
+
+    /*
+     * This procedure intentionally reports an unknown eNB UE context
+     * at warning level below, while the generic helper reports it as an error.
+     */
     enb_ue = enb_ue_find_by_mme_ue_s1ap_id(*MME_UE_S1AP_ID);
     if (!enb_ue) {
         ogs_warn("No ENB UE Context : MME_UE_S1AP_ID[%d]",
                 (int)*MME_UE_S1AP_ID);
+        r = s1ap_send_error_indication(enb,
+                MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+
+    if (enb_ue->enb_id != enb->id) {
+        ogs_error("MME_UE_S1AP_ID[%lld] does not belong to this eNB "
+                "[UE:eNB-ID:%llu, Message:eNB-ID:%llu]",
+                (long long)*MME_UE_S1AP_ID,
+                (unsigned long long)enb_ue->enb_id,
+                (unsigned long long)enb->id);
+        r = s1ap_send_error_indication(enb,
+                MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+
+    if (enb_ue->enb_ue_s1ap_id != *ENB_UE_S1AP_ID) {
+        ogs_error("Invalid ENB_UE_S1AP_ID[%lld] for "
+                "MME_UE_S1AP_ID[%lld] [expected:%u]",
+                (long long)*ENB_UE_S1AP_ID,
+                (long long)*MME_UE_S1AP_ID,
+                enb_ue->enb_ue_s1ap_id);
         r = s1ap_send_error_indication(enb,
                 MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
                 S1AP_Cause_PR_radioNetwork,
@@ -2069,28 +2108,6 @@ void s1ap_handle_ue_context_release_request(
         return;
     }
 
-    {
-        /*
-         * The target eNB gives up the UE it prepared for an S10 relocation
-         * (e.g. radio connection with UE lost: the UE never completed the
-         * access): the relocation is cancelled. Release it now rather than
-         * waiting for the guard timer.
-         */
-        mme_ue_t *s10_mme_ue = mme_ue_find_by_id(enb_ue->mme_ue_id);
-        if (s10_mme_ue && s10_mme_ue->enb_ue_id == enb_ue->id &&
-            s10_mme_ue->s10.state >= MME_S10_TGT_HO_REQUEST &&
-            s10_mme_ue->s10.state <= MME_S10_TGT_PREPARED) {
-            ogs_warn("[%s] Target eNB released the UE prepared for S10 "
-                    "relocation [Cause:%d/%d]: relocation cancelled",
-                    s10_mme_ue->imsi_bcd, Cause->present,
-                    (int)Cause->choice.radioNetwork);
-            mme_s10_target_fail(s10_mme_ue,
-                    OGS_GTP2_CAUSE_RELOCATION_FAILURE,
-                    "target eNB released the prepared UE");
-            return;
-        }
-    }
-
     enb_ue->relcause.group = Cause->present;
     enb_ue->relcause.cause = (int)Cause->choice.radioNetwork;
     mme_send_release_access_bearer_or_ue_context_release(enb_ue);
@@ -2118,19 +2135,19 @@ void s1ap_handle_ue_context_release_complete(
     successfulOutcome = message->choice.successfulOutcome;
     ogs_assert(successfulOutcome);
     UEContextReleaseComplete =
-        &successfulOutcome->value.choice.UEContextReleaseComplete;
+        successfulOutcome->value.choice.UEContextReleaseComplete;
     ogs_assert(UEContextReleaseComplete);
 
     ogs_debug("UEContextReleaseComplete");
 
-    for (i = 0; i < UEContextReleaseComplete->protocolIEs.list.count; i++) {
-        ie = UEContextReleaseComplete->protocolIEs.list.array[i];
+    for (i = 0; i < OGS_ASN_LIST_COUNT(UEContextReleaseComplete->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(UEContextReleaseComplete->protocolIEs, i);
         switch (ie->id) {
         case S1AP_ProtocolIE_ID_id_MME_UE_S1AP_ID:
-            MME_UE_S1AP_ID = &ie->value.choice.MME_UE_S1AP_ID;
+            MME_UE_S1AP_ID = ie->value.choice.MME_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_eNB_UE_S1AP_ID:
-            ENB_UE_S1AP_ID = &ie->value.choice.ENB_UE_S1AP_ID;
+            ENB_UE_S1AP_ID = ie->value.choice.ENB_UE_S1AP_ID;
             break;
         default:
             break;
@@ -2139,6 +2156,8 @@ void s1ap_handle_ue_context_release_complete(
 
     ogs_debug("    IP[%s] ENB_ID[%d]",
             OGS_ADDR(enb->sctp.addr, buf), enb->enb_id);
+
+    /* Do not use s1ap_find_enb_ue_by_message_ue_ids() here. */
 
     if (!ENB_UE_S1AP_ID) {
         ogs_error("No ENB_UE_S1AP_ID");
@@ -2179,6 +2198,31 @@ void s1ap_handle_ue_context_release_complete(
         return;
     }
 
+    if (enb_ue->enb_id != enb->id) {
+        ogs_error("MME_UE_S1AP_ID[%lld] does not belong to this eNB "
+                "[UE:eNB-ID:%llu, Message:eNB-ID:%llu]",
+                (long long)*MME_UE_S1AP_ID,
+                (unsigned long long)enb_ue->enb_id,
+                (unsigned long long)enb->id);
+        r = s1ap_send_error_indication(enb,
+                MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+
+    /*
+     * Do not add the eNB UE S1AP ID consistency check used by
+     * s1ap_find_enb_ue_by_message_ue_ids():
+     *
+     *     if (enb_ue->enb_ue_s1ap_id != *ENB_UE_S1AP_ID)
+     *
+     * UEContextReleaseComplete is resolved by MME_UE_S1AP_ID. Keep the
+     * existing completion behavior after verifying that the sender eNB owns
+     * the resolved eNB UE context.
+     */
     s1ap_handle_ue_context_release_action(enb_ue);
 }
 
@@ -2284,10 +2328,6 @@ void s1ap_handle_ue_context_release_action(enb_ue_t *enb_ue)
             ogs_error("No UE(mme-ue) context");
 
         enb_ue_remove(enb_ue);
-
-        /* Source side of a completed S10 relocation: sessions go now */
-        if (mme_ue && mme_ue->s10.state == MME_S10_SRC_COMPLETING)
-            mme_s10_source_release_sessions(mme_ue);
         break;
     case S1AP_UE_CTX_REL_UE_CONTEXT_REMOVE:
         ogs_debug("    Action: UE context remove");
@@ -2400,6 +2440,8 @@ void s1ap_handle_e_rab_modification_indication(
 {
     char buf[OGS_ADDRSTRLEN];
     int i, r, rv;
+    enb_s1u_endpoint_t endpoints[S1AP_maxnoofE_RABs];
+    int num_endpoints;
 
     S1AP_InitiatingMessage_t *initiatingMessage = NULL;
     S1AP_E_RABModificationIndication_t *E_RABModificationIndication = NULL;
@@ -2407,7 +2449,7 @@ void s1ap_handle_e_rab_modification_indication(
     S1AP_E_RABModificationIndicationIEs_t *ie = NULL;
     S1AP_MME_UE_S1AP_ID_t *MME_UE_S1AP_ID = NULL;
     S1AP_ENB_UE_S1AP_ID_t *ENB_UE_S1AP_ID = NULL;
-    S1AP_E_RABToBeModifiedListBearerModInd_t
+    struct S1AP_E_RABToBeModifiedListBearerModInd
         *E_RABToBeModifiedListBearerModInd = NULL;
 
     enb_ue_t *enb_ue = NULL;
@@ -2419,23 +2461,23 @@ void s1ap_handle_e_rab_modification_indication(
     ogs_assert(message);
     initiatingMessage = message->choice.initiatingMessage;
     ogs_assert(initiatingMessage);
-    E_RABModificationIndication = &initiatingMessage->value.choice.E_RABModificationIndication;
+    E_RABModificationIndication = initiatingMessage->value.choice.E_RABModificationIndication;
     ogs_assert(E_RABModificationIndication);
 
     ogs_info("E_RABModificationIndication");
 
-    for (i = 0; i < E_RABModificationIndication->protocolIEs.list.count; i++) {
-        ie = E_RABModificationIndication->protocolIEs.list.array[i];
+    for (i = 0; i < OGS_ASN_LIST_COUNT(E_RABModificationIndication->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(E_RABModificationIndication->protocolIEs, i);
         switch (ie->id) {
         case S1AP_ProtocolIE_ID_id_MME_UE_S1AP_ID:
-            MME_UE_S1AP_ID = &ie->value.choice.MME_UE_S1AP_ID;
+            MME_UE_S1AP_ID = ie->value.choice.MME_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_eNB_UE_S1AP_ID:
-            ENB_UE_S1AP_ID = &ie->value.choice.ENB_UE_S1AP_ID;
+            ENB_UE_S1AP_ID = ie->value.choice.ENB_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_E_RABToBeModifiedListBearerModInd:
             E_RABToBeModifiedListBearerModInd =
-                &ie->value.choice.E_RABToBeModifiedListBearerModInd;
+                ie->value.choice.E_RABToBeModifiedListBearerModInd;
             break;
         default:
             break;
@@ -2445,42 +2487,10 @@ void s1ap_handle_e_rab_modification_indication(
     ogs_debug("    IP[%s] ENB_ID[%d]",
             OGS_ADDR(enb->sctp.addr, buf), enb->enb_id);
 
-    if (!ENB_UE_S1AP_ID) {
-        ogs_error("No ENB_UE_S1AP_ID");
-        r = s1ap_send_error_indication(enb, NULL, NULL,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (*ENB_UE_S1AP_ID > 0x00ffffff) {
-        ogs_error("Invalid ENB_UE_S1AP_ID [%lx]", *ENB_UE_S1AP_ID);
-        r = s1ap_send_error_indication(enb, NULL, NULL,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (!MME_UE_S1AP_ID) {
-        ogs_error("No MME_UE_S1AP_ID");
-        r = s1ap_send_error_indication(enb, NULL, ENB_UE_S1AP_ID,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-    enb_ue = enb_ue_find_by_mme_ue_s1ap_id(*MME_UE_S1AP_ID);
+    enb_ue = s1ap_find_enb_ue_by_message_ue_ids(
+            enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID);
     if (!enb_ue) {
-        ogs_warn("No ENB UE Context : MME_UE_S1AP_ID[%d]",
-                (int)*MME_UE_S1AP_ID);
-        r = s1ap_send_error_indication(enb,
-                MME_UE_S1AP_ID, NULL,
-                S1AP_Cause_PR_radioNetwork,
-                S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        ogs_error("%s: Failed to find eNB UE by S1AP UE IDs", __func__);
         return;
     }
 
@@ -2498,20 +2508,41 @@ void s1ap_handle_e_rab_modification_indication(
 
     mme_ue = mme_ue_find_by_id(enb_ue->mme_ue_id);
     if (!mme_ue) {
-        ogs_error("No UE(mme-ue) context");
+        /*
+         * Stale S1 context - see s1ap_handle_uplink_nas_transport()
+         * for the rationale. Send UEContextReleaseCommand so the eNB
+         * cleans up its end of the stale RAN context.
+         */
+        ogs_error("E-RABModificationIndication on stale S1 context "
+                "[MME_UE_S1AP_ID:%d] - sending UEContextReleaseCommand",
+                enb_ue->mme_ue_s1ap_id);
+        r = s1ap_send_ue_context_release_command(
+                enb_ue, S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unspecified,
+                S1AP_UE_CTX_REL_S1_CONTEXT_REMOVE, 0);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
         return;
     }
 
-    ogs_list_init(&mme_ue->bearer_to_modify_list);
+    /* A rejected list must leave the current bearer endpoints intact. */
+    num_endpoints = OGS_ASN_LIST_COUNT(E_RABToBeModifiedListBearerModInd);
+    if (num_endpoints > (int)OGS_ARRAY_SIZE(endpoints)) {
+        ogs_error("Too many E-RAB items [%d]", num_endpoints);
+        r = s1ap_send_error_indication2(mme_ue,
+                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
 
-    for (i = 0; i < E_RABToBeModifiedListBearerModInd->list.count; i++) {
+    for (i = 0; i < num_endpoints; i++) {
         S1AP_E_RABToBeModifiedItemBearerModIndIEs_t *item = NULL;
         S1AP_E_RABToBeModifiedItemBearerModInd_t *e_rab = NULL;
 
         mme_bearer_t *bearer = NULL;
 
-        item = (S1AP_E_RABToBeModifiedItemBearerModIndIEs_t *)
-                E_RABToBeModifiedListBearerModInd->list.array[i];
+        item = OGS_ASN_LIST_GET(E_RABToBeModifiedListBearerModInd, i);
         if (!item) {
             ogs_error("No S1AP_E_RABToBeModifiedItemBearerModIndIEs_t");
             r = s1ap_send_error_indication2(mme_ue,
@@ -2521,7 +2552,7 @@ void s1ap_handle_e_rab_modification_indication(
             return;
         }
 
-        e_rab = &item->value.choice.E_RABToBeModifiedItemBearerModInd;
+        e_rab = item->value.choice.E_RABToBeModifiedItemBearerModInd;
         if (!e_rab) {
             ogs_error("No E_RABToBeModifiedItemBearerModInd");
             r = s1ap_send_error_indication2(mme_ue,
@@ -2542,10 +2573,10 @@ void s1ap_handle_e_rab_modification_indication(
             return;
         }
 
-        if (e_rab->dL_GTP_TEID.size != sizeof(bearer->enb_s1u_teid)) {
+        if (e_rab->dL_GTP_TEID.size != sizeof(endpoints[i].teid)) {
             ogs_error("Invalid e_rab->dL_GTP_TEID.size = %d (expected %d)",
                     (int)e_rab->dL_GTP_TEID.size,
-                    (int)sizeof(bearer->enb_s1u_teid));
+                    (int)sizeof(endpoints[i].teid));
             r = s1ap_send_error_indication2(mme_ue,
                     S1AP_Cause_PR_protocol,
                     S1AP_CauseProtocol_semantic_error);
@@ -2553,15 +2584,9 @@ void s1ap_handle_e_rab_modification_indication(
             ogs_assert(r != OGS_ERROR);
             return;
         }
-        memcpy(&bearer->enb_s1u_teid, e_rab->dL_GTP_TEID.buf,
-                sizeof(bearer->enb_s1u_teid));
-        bearer->enb_s1u_teid = be32toh(bearer->enb_s1u_teid);
-
-        ogs_debug("UE[%s] EBI[%d] Update enb_s1u_teid = 0x%x",
-                mme_ue->imsi_bcd, bearer->ebi, bearer->enb_s1u_teid);
 
         rv = ogs_asn_BIT_STRING_to_ip(
-                &e_rab->transportLayerAddress, &bearer->enb_s1u_ip);
+                &e_rab->transportLayerAddress, &endpoints[i].ip);
         if (rv != OGS_OK) {
             ogs_error("No transportLayerAddress [%d]",
                     (int)e_rab->e_RAB_ID);
@@ -2573,14 +2598,21 @@ void s1ap_handle_e_rab_modification_indication(
             return;
         }
 
+        endpoints[i].bearer = bearer;
+        memcpy(&endpoints[i].teid, e_rab->dL_GTP_TEID.buf,
+                sizeof(endpoints[i].teid));
+        endpoints[i].teid = be32toh(endpoints[i].teid);
+
         ogs_log_hexdump(OGS_LOG_DEBUG,
                 e_rab->transportLayerAddress.buf,
                 e_rab->transportLayerAddress.size);
-        ogs_debug("    IPv4(%d): 0x%x",
-                bearer->enb_s1u_ip.ipv4, bearer->enb_s1u_ip.addr);
-        ogs_debug("    IPv6(%d):", bearer->enb_s1u_ip.ipv6);
-        ogs_log_hexdump(OGS_LOG_DEBUG,
-                bearer->enb_s1u_ip.addr6, OGS_IPV6_LEN);
+    }
+
+    ogs_list_init(&mme_ue->bearer_to_modify_list);
+    for (i = 0; i < num_endpoints; i++) {
+        mme_bearer_t *bearer = endpoints[i].bearer;
+
+        apply_enb_s1u_endpoint(mme_ue, &endpoints[i]);
 
         if (ogs_list_exists(
                     &mme_ue->bearer_to_modify_list,
@@ -2588,7 +2620,7 @@ void s1ap_handle_e_rab_modification_indication(
             ogs_list_add(
                     &mme_ue->bearer_to_modify_list, &bearer->to_modify_node);
         else
-            ogs_warn("Bearer [%d] Duplicated", (int)e_rab->e_RAB_ID);
+            ogs_warn("Bearer [%d] Duplicated", bearer->ebi);
     }
 
     if (ogs_list_count(&mme_ue->bearer_to_modify_list)) {
@@ -2620,24 +2652,29 @@ void s1ap_handle_enb_direct_information_transfer(
     ogs_assert(message);
     initiatingMessage = message->choice.initiatingMessage;
     ogs_assert(initiatingMessage);
-    ENBDirectInformationTransfer = &initiatingMessage->value.choice.ENBDirectInformationTransfer;
+    ENBDirectInformationTransfer = initiatingMessage->value.choice.ENBDirectInformationTransfer;
     ogs_assert(ENBDirectInformationTransfer);
 
     ogs_info("Rx eNB DIRECT INFORMATION TRANSFER");
 
-    for (i = 0; i < ENBDirectInformationTransfer->protocolIEs.list.count; i++) {
-        ie = ENBDirectInformationTransfer->protocolIEs.list.array[i];
+    for (i = 0;
+            i < OGS_ASN_LIST_COUNT(ENBDirectInformationTransfer->protocolIEs);
+            i++) {
+        ie = OGS_ASN_LIST_GET(ENBDirectInformationTransfer->protocolIEs, i);
         switch (ie->id) {
         case S1AP_ProtocolIE_ID_id_Inter_SystemInformationTransferTypeEDT:
-            Inter_SystemInformationTransferType = &ie->value.choice.Inter_SystemInformationTransferType;
+            Inter_SystemInformationTransferType =
+                ie->value.choice.Inter_SystemInformationTransferType;
             break;
         default:
             break;
         }
     }
 
-    /* Clang scan-build SA: NULL pointer dereference: Inter_SystemInformationTransferType=NULL if above
-     * protocolIEs.list.count=0 in loop. */
+    /*
+     * Clang scan-build SA:
+     * NULL pointer dereference if protocolIEs list becomes empty above.
+     */
     if (!Inter_SystemInformationTransferType) {
         ogs_warn("No Inter_SystemInformationTransferType");
         r = s1ap_send_error_indication(enb, NULL, NULL,
@@ -2649,6 +2686,14 @@ void s1ap_handle_enb_direct_information_transfer(
 
 
     RIMTransfer = Inter_SystemInformationTransferType->choice.rIMTransfer;
+    if (!RIMTransfer) {
+        ogs_warn("No RIMTransfer");
+        r = s1ap_send_error_indication(enb, NULL, NULL,
+                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
 
     RIMInformation = &RIMTransfer->rIMInformation;
     RIMRoutingAddress = RIMTransfer->rIMRoutingAddress; /* optional */
@@ -2669,10 +2714,18 @@ void s1ap_handle_enb_direct_information_transfer(
             ogs_assert(r != OGS_ERROR);
             return;
         }
-        if (geran_cell_id->lAI.pLMNidentity.size != sizeof(plmn_id)) {
-            ogs_error("Invalid geran_cell_id->lAI.pLMNidentity.size = %d "
+        if (!geran_cell_id->lAI) {
+            ogs_error("No geran_cell_id->lAI");
+            r = s1ap_send_error_indication(enb, NULL, NULL,
+                    S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
+            ogs_expect(r == OGS_OK);
+            ogs_assert(r != OGS_ERROR);
+            return;
+        }
+        if (geran_cell_id->lAI->pLMNidentity.size != sizeof(plmn_id)) {
+            ogs_error("Invalid geran_cell_id->lAI->pLMNidentity.size = %d "
                     "(expected %d)",
-                    (int)geran_cell_id->lAI.pLMNidentity.size,
+                    (int)geran_cell_id->lAI->pLMNidentity.size,
                     (int)sizeof(plmn_id));
             r = s1ap_send_error_indication(enb, NULL, NULL,
                     S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
@@ -2680,10 +2733,10 @@ void s1ap_handle_enb_direct_information_transfer(
             ogs_assert(r != OGS_ERROR);
             return;
         }
-        if (geran_cell_id->lAI.lAC.size != sizeof(uint16_t)) {
-            ogs_error("Invalid geran_cell_id->lAI.lAC.size = %d "
+        if (geran_cell_id->lAI->lAC.size != sizeof(uint16_t)) {
+            ogs_error("Invalid geran_cell_id->lAI->lAC.size = %d "
                     "(expected %d)",
-                    (int)geran_cell_id->lAI.lAC.size,
+                    (int)geran_cell_id->lAI->lAC.size,
                     (int)sizeof(uint16_t));
             r = s1ap_send_error_indication(enb, NULL, NULL,
                     S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
@@ -2702,9 +2755,9 @@ void s1ap_handle_enb_direct_information_transfer(
             ogs_assert(r != OGS_ERROR);
             return;
         }
-        memcpy(&plmn_id, geran_cell_id->lAI.pLMNidentity.buf, sizeof(plmn_id));
+        memcpy(&plmn_id, geran_cell_id->lAI->pLMNidentity.buf, sizeof(plmn_id));
         ogs_nas_from_plmn_id(&rai.lai.nas_plmn_id, &plmn_id);
-        memcpy(&rai.lai.lac, geran_cell_id->lAI.lAC.buf, sizeof(uint16_t));
+        memcpy(&rai.lai.lac, geran_cell_id->lAI->lAC.buf, sizeof(uint16_t));
         rai.lai.lac = be16toh(rai.lai.lac);
         rai.rac = *geran_cell_id->rAC.buf;
         memcpy(&cell_id, geran_cell_id->cI.buf, sizeof(uint16_t));
@@ -2752,6 +2805,8 @@ void s1ap_handle_path_switch_request(
         mme_enb_t *enb, ogs_s1ap_message_t *message)
 {
     int i, r, rv;
+    enb_s1u_endpoint_t endpoints[S1AP_maxnoofE_RABs];
+    int num_endpoints;
     char buf[OGS_ADDRSTRLEN];
 
     S1AP_InitiatingMessage_t *initiatingMessage = NULL;
@@ -2759,7 +2814,7 @@ void s1ap_handle_path_switch_request(
 
     S1AP_PathSwitchRequestIEs_t *ie = NULL;
     S1AP_ENB_UE_S1AP_ID_t *ENB_UE_S1AP_ID = NULL;
-    S1AP_E_RABToBeSwitchedDLList_t *E_RABToBeSwitchedDLList = NULL;
+    struct S1AP_E_RABToBeSwitchedDLList *E_RABToBeSwitchedDLList = NULL;
     S1AP_MME_UE_S1AP_ID_t *MME_UE_S1AP_ID = NULL;
     S1AP_EUTRAN_CGI_t *EUTRAN_CGI = NULL;
     S1AP_TAI_t *TAI = NULL;
@@ -2771,11 +2826,11 @@ void s1ap_handle_path_switch_request(
     S1AP_EncryptionAlgorithms_t    *encryptionAlgorithms = NULL;
     S1AP_IntegrityProtectionAlgorithms_t *integrityProtectionAlgorithms = NULL;
     uint16_t eea = 0, eia = 0;
-    uint8_t eea0 = 0, eia0 = 0;
+    uint8_t received_eea = 0, received_eia = 0;
+    bool ue_security_capability_mismatch = false;
 
     enb_ue_t *enb_ue = NULL;
     mme_ue_t *mme_ue = NULL;
-    ogs_pkbuf_t *s1apbuf = NULL;
 
     ogs_eps_tai_t tai;
     int served_tai_index = 0;
@@ -2788,32 +2843,31 @@ void s1ap_handle_path_switch_request(
     ogs_assert(message);
     initiatingMessage = message->choice.initiatingMessage;
     ogs_assert(initiatingMessage);
-    PathSwitchRequest = &initiatingMessage->value.choice.PathSwitchRequest;
+    PathSwitchRequest = initiatingMessage->value.choice.PathSwitchRequest;
     ogs_assert(PathSwitchRequest);
 
     ogs_info("PathSwitchRequest");
 
-    for (i = 0; i < PathSwitchRequest->protocolIEs.list.count; i++) {
-        ie = PathSwitchRequest->protocolIEs.list.array[i];
+    for (i = 0; i < OGS_ASN_LIST_COUNT(PathSwitchRequest->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(PathSwitchRequest->protocolIEs, i);
         switch (ie->id) {
         case S1AP_ProtocolIE_ID_id_eNB_UE_S1AP_ID:
-            ENB_UE_S1AP_ID = &ie->value.choice.ENB_UE_S1AP_ID;
+            ENB_UE_S1AP_ID = ie->value.choice.ENB_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_E_RABToBeSwitchedDLList:
-            E_RABToBeSwitchedDLList =
-                &ie->value.choice.E_RABToBeSwitchedDLList;
+            E_RABToBeSwitchedDLList = ie->value.choice.E_RABToBeSwitchedDLList;
             break;
         case S1AP_ProtocolIE_ID_id_SourceMME_UE_S1AP_ID:
-            MME_UE_S1AP_ID = &ie->value.choice.MME_UE_S1AP_ID;
+            MME_UE_S1AP_ID = ie->value.choice.MME_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_EUTRAN_CGI:
-            EUTRAN_CGI = &ie->value.choice.EUTRAN_CGI;
+            EUTRAN_CGI = ie->value.choice.EUTRAN_CGI;
             break;
         case S1AP_ProtocolIE_ID_id_TAI:
-            TAI = &ie->value.choice.TAI;
+            TAI = ie->value.choice.TAI;
             break;
         case S1AP_ProtocolIE_ID_id_UESecurityCapabilities:
-            UESecurityCapabilities = &ie->value.choice.UESecurityCapabilities;
+            UESecurityCapabilities = ie->value.choice.UESecurityCapabilities;
             break;
         default:
             break;
@@ -2855,16 +2909,32 @@ void s1ap_handle_path_switch_request(
                 (int)*MME_UE_S1AP_ID,
                 OGS_ADDR(enb->sctp.addr, buf), enb->enb_id);
 
-        s1apbuf = s1ap_build_path_switch_failure(
-                *ENB_UE_S1AP_ID, *MME_UE_S1AP_ID,
+        r = s1ap_send_path_switch_failure(
+                enb, *ENB_UE_S1AP_ID, *MME_UE_S1AP_ID,
                 S1AP_Cause_PR_radioNetwork,
                 S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
-        if (!s1apbuf) {
-            ogs_error("s1ap_build_path_switch_failure() failed");
-            return;
-        }
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
 
-        r = s1ap_send_to_enb(enb, s1apbuf, S1AP_NON_UE_SIGNALLING);
+    /*
+     * enb_ue_switch_to_enb() requires the source eNB. The MME removes
+     * enb_ue together with its eNB when the S1 association is lost
+     * (mme_gtp_send_release_all_ue_in_enb()), so this is not expected
+     * today; keep the same check as ngap_handle_path_switch_request()
+     * rather than dereference a removed eNB.
+     */
+    if (!mme_enb_find_by_id(enb_ue->enb_id)) {
+        ogs_error("[%d] eNB has already been removed : "
+                "ENB_UE_S1AP_ID[%d] MME_UE_S1AP_ID[%d]",
+                enb_ue->enb_id,
+                enb_ue->enb_ue_s1ap_id, enb_ue->mme_ue_s1ap_id);
+
+        r = s1ap_send_path_switch_failure(
+                enb, *ENB_UE_S1AP_ID, *MME_UE_S1AP_ID,
+                S1AP_Cause_PR_protocol,
+                S1AP_CauseProtocol_message_not_compatible_with_receiver_state);
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
         return;
@@ -2942,20 +3012,36 @@ void s1ap_handle_path_switch_request(
     mme_ue = mme_ue_find_by_id(enb_ue->mme_ue_id);
     if (!mme_ue) {
         ogs_error("No UE(mme-ue) context");
+        r = s1ap_send_path_switch_failure(
+                enb, *ENB_UE_S1AP_ID, *MME_UE_S1AP_ID,
+                S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
+        ogs_expect(r == OGS_OK);
         return;
     }
 
+    /*
+     * An S1 handover leg can still reference the MME UE after the
+     * active S1 connection has been released or moved to another leg.
+     */
+    if (mme_ue->enb_ue_id != enb_ue->id) {
+        ogs_error("Inactive S1 context for path switch "
+                "[MME_UE_S1AP_ID:%lld]", (long long)*MME_UE_S1AP_ID);
+        r = s1ap_send_path_switch_failure(
+                enb, *ENB_UE_S1AP_ID, *MME_UE_S1AP_ID,
+                S1AP_Cause_PR_protocol,
+                S1AP_CauseProtocol_message_not_compatible_with_receiver_state);
+        ogs_expect(r == OGS_OK);
+        return;
+    }
+
+    mme_ue->send_ue_security_capability_in_path_switch_ack = false;
+
     if (!SECURITY_CONTEXT_IS_VALID(mme_ue)) {
         ogs_error("No Security Context");
-        s1apbuf = s1ap_build_path_switch_failure(
-                *ENB_UE_S1AP_ID, *MME_UE_S1AP_ID,
+        r = s1ap_send_path_switch_failure(
+                enb, *ENB_UE_S1AP_ID, *MME_UE_S1AP_ID,
                 S1AP_Cause_PR_nas, S1AP_CauseNas_authentication_failure);
-        if (!s1apbuf) {
-            ogs_error("s1ap_build_path_switch_failure() failed");
-            return;
-        }
-
-        r = s1ap_send_to_enb_ue(enb_ue, s1apbuf);
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
         return;
@@ -2968,24 +3054,22 @@ void s1ap_handle_path_switch_request(
             ogs_plmn_id_hexdump(&mme_ue->e_cgi.plmn_id),
             mme_ue->e_cgi.cell_id);
 
-    /* Update ENB-UE-S1AP-ID */
-    enb_ue->enb_ue_s1ap_id = *ENB_UE_S1AP_ID;
-
-    /* Change enb_ue to the NEW eNB */
-    enb_ue_switch_to_enb(enb_ue, enb);
-
-    ogs_info("    NEW ENB_UE_S1AP_ID[%d] MME_UE_S1AP_ID[%d]",
-            enb_ue->enb_ue_s1ap_id, enb_ue->mme_ue_s1ap_id);
+    if (!UESecurityCapabilities) {
+        ogs_error("No UESecurityCapabilities");
+        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
 
     pLMNidentity = &TAI->pLMNidentity;
     if (pLMNidentity->size != sizeof(enb_ue->saved.tai.plmn_id)) {
         ogs_error("Invalid pLMNidentity->size = %d (expected %d)",
                 (int)pLMNidentity->size,
                 (int)sizeof(enb_ue->saved.tai.plmn_id));
-        r = s1ap_send_error_indication1(
-                enb_ue,
-                S1AP_Cause_PR_protocol,
-                S1AP_CauseProtocol_semantic_error);
+        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
         return;
@@ -2994,28 +3078,20 @@ void s1ap_handle_path_switch_request(
     if (tAC->size != sizeof(enb_ue->saved.tai.tac)) {
         ogs_error("Invalid tAC->size = %d (expected %d)",
                 (int)tAC->size, (int)sizeof(enb_ue->saved.tai.tac));
-        r = s1ap_send_error_indication1(
-                enb_ue,
-                S1AP_Cause_PR_protocol,
-                S1AP_CauseProtocol_semantic_error);
+        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
         return;
     }
-    memcpy(&enb_ue->saved.tai.plmn_id, pLMNidentity->buf,
-            sizeof(enb_ue->saved.tai.plmn_id));
-    memcpy(&enb_ue->saved.tai.tac, tAC->buf, sizeof(enb_ue->saved.tai.tac));
-    enb_ue->saved.tai.tac = be16toh(enb_ue->saved.tai.tac);
 
     pLMNidentity = &EUTRAN_CGI->pLMNidentity;
     if (pLMNidentity->size != sizeof(enb_ue->saved.e_cgi.plmn_id)) {
         ogs_error("Invalid pLMNidentity->size = %d (expected %d)",
                 (int)pLMNidentity->size,
                 (int)sizeof(enb_ue->saved.e_cgi.plmn_id));
-        r = s1ap_send_error_indication1(
-                enb_ue,
-                S1AP_Cause_PR_protocol,
-                S1AP_CauseProtocol_semantic_error);
+        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
         return;
@@ -3025,16 +3101,171 @@ void s1ap_handle_path_switch_request(
         ogs_error("Invalid cell_ID->size = %d (expected %d)",
                 (int)cell_ID->size,
                 (int)sizeof(enb_ue->saved.e_cgi.cell_id));
-        r = s1ap_send_error_indication1(
-                enb_ue,
-                S1AP_Cause_PR_protocol,
-                S1AP_CauseProtocol_semantic_error);
+        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
         return;
     }
+
+    encryptionAlgorithms =
+        &UESecurityCapabilities->encryptionAlgorithms;
+    integrityProtectionAlgorithms =
+        &UESecurityCapabilities->integrityProtectionAlgorithms;
+
+    if (encryptionAlgorithms->size != sizeof(eea)) {
+        ogs_error("Invalid encryptionAlgorithms->size = %d (expected %d)",
+                (int)encryptionAlgorithms->size,
+                (int)sizeof(eea));
+        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_protocol,
+                S1AP_CauseProtocol_message_not_compatible_with_receiver_state);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+    /*
+     * The MME shall verify that the UE security capabilities received
+     * from the target eNB are the same as the UE security capabilities
+     * locally stored in the MME.
+     *
+     * If there is a mismatch, the MME shall send its locally stored
+     * UE security capabilities to the target eNB in the
+     * Path Switch Request Acknowledge message.
+     *
+     * Therefore, do not overwrite mme_ue->ue_network_capability
+     * with the value received in PathSwitchRequest.
+     */
+    memcpy(&eea, encryptionAlgorithms->buf, sizeof(eea));
+    eea = be16toh(eea);
+    received_eea = eea >> 9;
+
+    if (integrityProtectionAlgorithms->size != sizeof(eia)) {
+        ogs_error("Invalid integrityProtectionAlgorithms->size = %d "
+                "(expected %d)",
+                (int)integrityProtectionAlgorithms->size,
+                (int)sizeof(eia));
+        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_protocol,
+                S1AP_CauseProtocol_message_not_compatible_with_receiver_state);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+    memcpy(&eia, integrityProtectionAlgorithms->buf, sizeof(eia));
+    eia = be16toh(eia);
+    received_eia = eia >> 9;
+
+    if (received_eea != (mme_ue->ue_network_capability.eea & 0x7f) ||
+        received_eia != (mme_ue->ue_network_capability.eia & 0x7f)) {
+        ue_security_capability_mismatch = true;
+    }
+
+    /* Validate all E-RABs before switching the serving eNB. */
+    num_endpoints = OGS_ASN_LIST_COUNT(E_RABToBeSwitchedDLList);
+    if (num_endpoints > (int)OGS_ARRAY_SIZE(endpoints)) {
+        ogs_error("Too many E-RAB items [%d]", num_endpoints);
+        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+
+    for (i = 0; i < num_endpoints; i++) {
+        S1AP_E_RABToBeSwitchedDLItemIEs_t *item = NULL;
+        S1AP_E_RABToBeSwitchedDLItem_t *e_rab = NULL;
+
+        mme_bearer_t *bearer = NULL;
+
+        item = OGS_ASN_LIST_GET(E_RABToBeSwitchedDLList, i);
+        if (!item) {
+            ogs_error("No S1AP_E_RABToBeSwitchedDLItemIEs_t");
+            r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID,
+                    ENB_UE_S1AP_ID, S1AP_Cause_PR_protocol,
+                    S1AP_CauseProtocol_semantic_error);
+            ogs_expect(r == OGS_OK);
+            ogs_assert(r != OGS_ERROR);
+            return;
+        }
+
+        e_rab = item->value.choice.E_RABToBeSwitchedDLItem;
+        if (!e_rab) {
+            ogs_error("No E_RABToBeSwitchedDLItem");
+            r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID,
+                    ENB_UE_S1AP_ID, S1AP_Cause_PR_protocol,
+                    S1AP_CauseProtocol_semantic_error);
+            ogs_expect(r == OGS_OK);
+            ogs_assert(r != OGS_ERROR);
+            return;
+        }
+
+        bearer = mme_bearer_find_by_ue_ebi(mme_ue, e_rab->e_RAB_ID);
+        if (!bearer) {
+            ogs_error("No Bearer [%d]", (int)e_rab->e_RAB_ID);
+            r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID,
+                    ENB_UE_S1AP_ID, S1AP_Cause_PR_radioNetwork,
+                    S1AP_CauseRadioNetwork_unknown_E_RAB_ID);
+            ogs_expect(r == OGS_OK);
+            ogs_assert(r != OGS_ERROR);
+            return;
+        }
+
+        if (e_rab->gTP_TEID.size != sizeof(endpoints[i].teid)) {
+            ogs_error("Invalid e_rab->gTP_TEID.size = %d (expected %d)",
+                    (int)e_rab->gTP_TEID.size,
+                    (int)sizeof(endpoints[i].teid));
+            r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID,
+                    ENB_UE_S1AP_ID, S1AP_Cause_PR_protocol,
+                    S1AP_CauseProtocol_semantic_error);
+            ogs_expect(r == OGS_OK);
+            ogs_assert(r != OGS_ERROR);
+            return;
+        }
+
+        rv = ogs_asn_BIT_STRING_to_ip(
+                &e_rab->transportLayerAddress, &endpoints[i].ip);
+        if (rv != OGS_OK) {
+            ogs_error("No transportLayerAddress [%d]",
+                    (int)e_rab->e_RAB_ID);
+            r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID,
+                    ENB_UE_S1AP_ID, S1AP_Cause_PR_protocol,
+                    S1AP_CauseProtocol_abstract_syntax_error_falsely_constructed_message);
+            ogs_expect(r == OGS_OK);
+            ogs_assert(r != OGS_ERROR);
+            return;
+        }
+
+        endpoints[i].bearer = bearer;
+        memcpy(&endpoints[i].teid, e_rab->gTP_TEID.buf,
+                sizeof(endpoints[i].teid));
+        endpoints[i].teid = be32toh(endpoints[i].teid);
+
+        ogs_log_hexdump(OGS_LOG_DEBUG,
+                e_rab->transportLayerAddress.buf,
+                e_rab->transportLayerAddress.size);
+    }
+
+    /* Update ENB-UE-S1AP-ID */
+    enb_ue->enb_ue_s1ap_id = *ENB_UE_S1AP_ID;
+
+    /* Change enb_ue to the NEW eNB after mandatory IE validation */
+    enb_ue_switch_to_enb(enb_ue, enb);
+
+    ogs_info("    NEW ENB_UE_S1AP_ID[%d] MME_UE_S1AP_ID[%d]",
+            enb_ue->enb_ue_s1ap_id, enb_ue->mme_ue_s1ap_id);
+
+    pLMNidentity = &TAI->pLMNidentity;
+    memcpy(&enb_ue->saved.tai.plmn_id, pLMNidentity->buf,
+            sizeof(enb_ue->saved.tai.plmn_id));
+    tAC = &TAI->tAC;
+    memcpy(&enb_ue->saved.tai.tac, tAC->buf, sizeof(enb_ue->saved.tai.tac));
+    enb_ue->saved.tai.tac = be16toh(enb_ue->saved.tai.tac);
+
+    pLMNidentity = &EUTRAN_CGI->pLMNidentity;
     memcpy(&enb_ue->saved.e_cgi.plmn_id, pLMNidentity->buf,
             sizeof(enb_ue->saved.e_cgi.plmn_id));
+    cell_ID = &EUTRAN_CGI->cell_ID;
     memcpy(&enb_ue->saved.e_cgi.cell_id, cell_ID->buf,
             sizeof(enb_ue->saved.e_cgi.cell_id));
     enb_ue->saved.e_cgi.cell_id = (be32toh(enb_ue->saved.e_cgi.cell_id) >> 4);
@@ -3052,132 +3283,24 @@ void s1ap_handle_path_switch_request(
     memcpy(&mme_ue->e_cgi, &enb_ue->saved.e_cgi, sizeof(ogs_e_cgi_t));
     mme_ue->ue_location_timestamp = ogs_time_now();
 
-    ogs_assert(UESecurityCapabilities);
-    encryptionAlgorithms =
-        &UESecurityCapabilities->encryptionAlgorithms;
-    integrityProtectionAlgorithms =
-        &UESecurityCapabilities->integrityProtectionAlgorithms;
+    if (ue_security_capability_mismatch) {
+        mme_ue->send_ue_security_capability_in_path_switch_ack = true;
 
-    if (encryptionAlgorithms->size != sizeof(eea)) {
-        ogs_error("Invalid encryptionAlgorithms->size = %d (expected %d)",
-                (int)encryptionAlgorithms->size,
-                (int)sizeof(eea));
-        r = s1ap_send_error_indication1(
-                enb_ue,
-                S1AP_Cause_PR_protocol,
-                S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
+        ogs_warn("[%s] UE Security Capability mismatch in "
+                "PathSwitchRequest",
+                MME_UE_HAVE_IMSI(mme_ue) ? mme_ue->imsi_bcd : "Unknown");
+        ogs_warn("    Stored  EEA[0x%x] EIA[0x%x]",
+                mme_ue->ue_network_capability.eea,
+                mme_ue->ue_network_capability.eia);
+        ogs_warn("    Received EEA[0x%x] EIA[0x%x]",
+                received_eea, received_eia);
     }
-    memcpy(&eea, encryptionAlgorithms->buf, sizeof(eea));
-    eea = be16toh(eea);
-    eea0 = mme_ue->ue_network_capability.eea0;
-    mme_ue->ue_network_capability.eea = eea >> 9;
-    mme_ue->ue_network_capability.eea0 = eea0;
-
-    if (integrityProtectionAlgorithms->size != sizeof(eia)) {
-        ogs_error("Invalid integrityProtectionAlgorithms->size = %d "
-                "(expected %d)",
-                (int)integrityProtectionAlgorithms->size,
-                (int)sizeof(eia));
-        r = s1ap_send_error_indication1(
-                enb_ue,
-                S1AP_Cause_PR_protocol,
-                S1AP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-    memcpy(&eia, integrityProtectionAlgorithms->buf, sizeof(eia));
-    eia = be16toh(eia);
-    eia0 = mme_ue->ue_network_capability.eia0;
-    mme_ue->ue_network_capability.eia = eia >> 9;
-    mme_ue->ue_network_capability.eia0 = eia0;
-
-    /* Update Security Context (NextHop) */
-    mme_ue->nhcc++;
-    ogs_kdf_nh_enb(mme_ue->kasme, mme_ue->nh, mme_ue->nh);
 
     ogs_list_init(&mme_ue->bearer_to_modify_list);
+    for (i = 0; i < num_endpoints; i++) {
+        mme_bearer_t *bearer = endpoints[i].bearer;
 
-    for (i = 0; i < E_RABToBeSwitchedDLList->list.count; i++) {
-        S1AP_E_RABToBeSwitchedDLItemIEs_t *item = NULL;
-        S1AP_E_RABToBeSwitchedDLItem_t *e_rab = NULL;
-
-        mme_bearer_t *bearer = NULL;
-
-        item = (S1AP_E_RABToBeSwitchedDLItemIEs_t *)
-            E_RABToBeSwitchedDLList->list.array[i];
-        if (!item) {
-            ogs_error("No S1AP_E_RABToBeSwitchedDLItemIEs_t");
-            r = s1ap_send_error_indication2(mme_ue,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-            return;
-        }
-
-        e_rab = &item->value.choice.E_RABToBeSwitchedDLItem;
-        if (!e_rab) {
-            ogs_error("No E_RABToBeSwitchedDLItem");
-            r = s1ap_send_error_indication2(mme_ue,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-            return;
-        }
-
-        bearer = mme_bearer_find_by_ue_ebi(mme_ue, e_rab->e_RAB_ID);
-        if (!bearer) {
-            ogs_error("No Bearer [%d]", (int)e_rab->e_RAB_ID);
-            r = s1ap_send_error_indication2(mme_ue,
-                    S1AP_Cause_PR_radioNetwork,
-                    S1AP_CauseRadioNetwork_unknown_E_RAB_ID);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-            return;
-        }
-
-        if (e_rab->gTP_TEID.size != sizeof(bearer->enb_s1u_teid)) {
-            ogs_error("Invalid e_rab->gTP_TEID.size = %d (expected %d)",
-                    (int)e_rab->gTP_TEID.size,
-                    (int)sizeof(bearer->enb_s1u_teid));
-            r = s1ap_send_error_indication2(mme_ue,
-                    S1AP_Cause_PR_protocol,
-                    S1AP_CauseProtocol_semantic_error);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-            return;
-        }
-        memcpy(&bearer->enb_s1u_teid, e_rab->gTP_TEID.buf,
-                sizeof(bearer->enb_s1u_teid));
-        bearer->enb_s1u_teid = be32toh(bearer->enb_s1u_teid);
-
-        ogs_debug("UE[%s] EBI[%d] Update enb_s1u_teid = 0x%x",
-                mme_ue->imsi_bcd, bearer->ebi, bearer->enb_s1u_teid);
-
-        rv = ogs_asn_BIT_STRING_to_ip(
-                &e_rab->transportLayerAddress, &bearer->enb_s1u_ip);
-        if (rv != OGS_OK) {
-            ogs_error("No transportLayerAddress [%d]",
-                    (int)e_rab->e_RAB_ID);
-            r = s1ap_send_error_indication2(mme_ue,
-                    S1AP_Cause_PR_protocol,
-                    S1AP_CauseProtocol_abstract_syntax_error_falsely_constructed_message);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-            return;
-        }
-
-        ogs_log_hexdump(OGS_LOG_DEBUG,
-                e_rab->transportLayerAddress.buf,
-                e_rab->transportLayerAddress.size);
-        ogs_debug("    IPv4(%d): 0x%x",
-                bearer->enb_s1u_ip.ipv4, bearer->enb_s1u_ip.addr);
-        ogs_debug("    IPv6(%d):", bearer->enb_s1u_ip.ipv6);
-        ogs_log_hexdump(OGS_LOG_DEBUG,
-                bearer->enb_s1u_ip.addr6, OGS_IPV6_LEN);
+        apply_enb_s1u_endpoint(mme_ue, &endpoints[i]);
 
         if (ogs_list_exists(
                     &mme_ue->bearer_to_modify_list,
@@ -3185,8 +3308,20 @@ void s1ap_handle_path_switch_request(
             ogs_list_add(
                     &mme_ue->bearer_to_modify_list, &bearer->to_modify_node);
         else
-            ogs_warn("Bearer [%d] Duplicated", (int)e_rab->e_RAB_ID);
+            ogs_warn("Bearer [%d] Duplicated", bearer->ebi);
     }
+
+    /*
+     * Update Security Context (NextHop)
+     *
+     * Defer NH/NCC derivation until every E-RAB in the PathSwitchRequest
+     * has been validated. An unknown E-RAB ID (or malformed GTP-TEID /
+     * transportLayerAddress) returns an ErrorIndication in the loop above;
+     * advancing the NextHop chain before that point would desynchronize
+     * the {NH, NCC} with the eNB with no rollback (TS 33.401 7.2.8).
+     */
+    mme_ue->nhcc++;
+    ogs_kdf_nh_enb(mme_ue->kasme, mme_ue->nh, mme_ue->nh);
 
     relocation = sgw_ue_check_if_relocated(mme_ue);
     if (relocation == SGW_WITHOUT_RELOCATION) {
@@ -3230,16 +3365,16 @@ void s1ap_handle_enb_configuration_transfer(
     initiatingMessage = message->choice.initiatingMessage;
     ogs_assert(initiatingMessage);
     ENBConfigurationTransfer =
-        &initiatingMessage->value.choice.ENBConfigurationTransfer;
+        initiatingMessage->value.choice.ENBConfigurationTransfer;
     ogs_assert(ENBConfigurationTransfer);
 
     ogs_debug("ENBConfigurationTransfer");
-    for (i = 0; i < ENBConfigurationTransfer->protocolIEs.list.count; i++) {
-        ie = ENBConfigurationTransfer->protocolIEs.list.array[i];
+    for (i = 0; i < OGS_ASN_LIST_COUNT(ENBConfigurationTransfer->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(ENBConfigurationTransfer->protocolIEs, i);
         switch (ie->id) {
         case S1AP_ProtocolIE_ID_id_SONConfigurationTransferECT:
             SONConfigurationTransfer =
-                &ie->value.choice.SONConfigurationTransfer;
+                ie->value.choice.SONConfigurationTransfer;
             break;
         default:
             break;
@@ -3251,23 +3386,48 @@ void s1ap_handle_enb_configuration_transfer(
 
     if (SONConfigurationTransfer) {
         S1AP_TargeteNB_ID_t *targeteNB_ID =
-            &SONConfigurationTransfer->targeteNB_ID;
+            SONConfigurationTransfer->targeteNB_ID;
         S1AP_SourceeNB_ID_t *sourceeNB_ID =
-            &SONConfigurationTransfer->sourceeNB_ID;
+            SONConfigurationTransfer->sourceeNB_ID;
 
         mme_enb_t *target_enb = NULL;
         uint32_t source_enb_id, target_enb_id;
         uint16_t source_tac, target_tac;
 
-        ogs_s1ap_ENB_ID_to_uint32(
-                &sourceeNB_ID->global_ENB_ID.eNB_ID, &source_enb_id);
-        ogs_s1ap_ENB_ID_to_uint32(
-                &targeteNB_ID->global_ENB_ID.eNB_ID, &target_enb_id);
+        if (!sourceeNB_ID || !targeteNB_ID ||
+                !sourceeNB_ID->global_ENB_ID ||
+                !sourceeNB_ID->global_ENB_ID->eNB_ID ||
+                !sourceeNB_ID->selected_TAI ||
+                !targeteNB_ID->global_ENB_ID ||
+                !targeteNB_ID->global_ENB_ID->eNB_ID ||
+                !targeteNB_ID->selected_TAI) {
+            ogs_error("Invalid SONConfigurationTransfer");
+            r = s1ap_send_error_indication(enb, NULL, NULL,
+                    S1AP_Cause_PR_radioNetwork,
+                    S1AP_CauseRadioNetwork_unknown_targetID);
+            ogs_expect(r == OGS_OK);
+            ogs_assert(r != OGS_ERROR);
+            return;
+        }
 
-        if (sourceeNB_ID->selected_TAI.tAC.size != sizeof(source_tac)) {
-            ogs_error("Invalid sourceeNB_ID->selected_TAI.tAC.size = %d "
+        if (ogs_s1ap_ENB_ID_to_uint32(
+                    sourceeNB_ID->global_ENB_ID->eNB_ID,
+                    &source_enb_id) != OGS_OK ||
+                ogs_s1ap_ENB_ID_to_uint32(
+                    targeteNB_ID->global_ENB_ID->eNB_ID,
+                    &target_enb_id) != OGS_OK) {
+            ogs_error("Invalid or unsupported SONConfigurationTransfer eNB-ID");
+            r = s1ap_send_error_indication(enb, NULL, NULL,
+                    S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
+            ogs_expect(r == OGS_OK);
+            ogs_assert(r != OGS_ERROR);
+            return;
+        }
+
+        if (sourceeNB_ID->selected_TAI->tAC.size != sizeof(source_tac)) {
+            ogs_error("Invalid sourceeNB_ID->selected_TAI->tAC.size = %d "
                     "(expected %d)",
-                    (int)sourceeNB_ID->selected_TAI.tAC.size,
+                    (int)sourceeNB_ID->selected_TAI->tAC.size,
                     (int)sizeof(source_tac));
             r = s1ap_send_error_indication(enb, NULL, NULL,
                     S1AP_Cause_PR_radioNetwork,
@@ -3276,10 +3436,10 @@ void s1ap_handle_enb_configuration_transfer(
             ogs_assert(r != OGS_ERROR);
             return;
         }
-        if (targeteNB_ID->selected_TAI.tAC.size != sizeof(target_tac)) {
-            ogs_error("Invalid targeteNB_ID->selected_TAI.tAC.size = %d "
+        if (targeteNB_ID->selected_TAI->tAC.size != sizeof(target_tac)) {
+            ogs_error("Invalid targeteNB_ID->selected_TAI->tAC.size = %d "
                     "(expected %d)",
-                    (int)targeteNB_ID->selected_TAI.tAC.size,
+                    (int)targeteNB_ID->selected_TAI->tAC.size,
                     (int)sizeof(target_tac));
             r = s1ap_send_error_indication(enb, NULL, NULL,
                     S1AP_Cause_PR_radioNetwork,
@@ -3288,23 +3448,23 @@ void s1ap_handle_enb_configuration_transfer(
             ogs_assert(r != OGS_ERROR);
             return;
         }
-        memcpy(&source_tac, sourceeNB_ID->selected_TAI.tAC.buf,
+        memcpy(&source_tac, sourceeNB_ID->selected_TAI->tAC.buf,
                 sizeof(source_tac));
         source_tac = be16toh(source_tac);
-        memcpy(&target_tac, targeteNB_ID->selected_TAI.tAC.buf,
+        memcpy(&target_tac, targeteNB_ID->selected_TAI->tAC.buf,
                 sizeof(target_tac));
         target_tac = be16toh(target_tac);
 
         ogs_debug("    Source : ENB_ID[%s:%d], TAC[%d]",
-                sourceeNB_ID->global_ENB_ID.eNB_ID.present ==
+                sourceeNB_ID->global_ENB_ID->eNB_ID->present ==
                     S1AP_ENB_ID_PR_homeENB_ID ? "Home" :
-                sourceeNB_ID->global_ENB_ID.eNB_ID.present ==
+                sourceeNB_ID->global_ENB_ID->eNB_ID->present ==
                     S1AP_ENB_ID_PR_macroENB_ID ? "Macro" : "Others",
                 source_enb_id, source_tac);
         ogs_debug("    Target : ENB_ID[%s:%d], TAC[%d]",
-                targeteNB_ID->global_ENB_ID.eNB_ID.present ==
+                targeteNB_ID->global_ENB_ID->eNB_ID->present ==
                     S1AP_ENB_ID_PR_homeENB_ID ? "Home" :
-                targeteNB_ID->global_ENB_ID.eNB_ID.present ==
+                targeteNB_ID->global_ENB_ID->eNB_ID->present ==
                     S1AP_ENB_ID_PR_macroENB_ID ? "Macro" : "Others",
                 target_enb_id, target_tac);
 
@@ -3328,125 +3488,6 @@ void s1ap_handle_enb_configuration_transfer(
     }
 }
 
-/*
- * Handover to a target eNB that is not served by this MME: relocate the UE
- * to a peer MME over S10 (TS 23.401 5.5.1.2.2, steps 2 and 3).
- *
- * STEP 1: only forwards the request to the peer MME. The peer is the first
- * entry of mme.s10 in the configuration. Selecting among several peers from
- * the target TAI is not implemented yet.
- */
-static void s1ap_handle_handover_required_s10(enb_ue_t *source_ue,
-                mme_ue_t *mme_ue, S1AP_Cause_t *Cause, S1AP_TargetID_t *TargetID,
-                S1AP_Source_ToTarget_TransparentContainer_t *Container,
-                uint32_t target_enb_id)
-{
-    int r;
-    char buf[OGS_ADDRSTRLEN];
-    mme_s10_peer_t *peer = NULL;
-    S1AP_TargeteNB_ID_t *targeteNB_ID = NULL;
-    S1AP_Global_ENB_ID_t *Global_ENB_ID = NULL;
-    S1AP_TAI_t *selected_TAI = NULL;
-    ogs_plmn_id_t plmn_id;
-    ogs_gtp2_target_identification_t target;
-    ogs_gtp2_f_cause_t f_cause;
-
-    ogs_assert(source_ue);
-    ogs_assert(mme_ue);
-    ogs_assert(Cause);
-    ogs_assert(TargetID);
-    ogs_assert(Container);
-
-    peer = ogs_list_first(&mme_self()->s10_list);
-    ogs_assert(peer);
-    if (ogs_list_count(&mme_self()->s10_list) > 1)
-        ogs_warn("Multiple S10 peers configured; using the first one");
-
-    targeteNB_ID = TargetID->choice.targeteNB_ID;
-    ogs_assert(targeteNB_ID);
-    Global_ENB_ID = &targeteNB_ID->global_ENB_ID;
-    selected_TAI = &targeteNB_ID->selected_TAI;
-
-    memset(&target, 0, sizeof(target));
-    switch (Global_ENB_ID->eNB_ID.present) {
-    case S1AP_ENB_ID_PR_macroENB_ID:
-        target.target_type = OGS_GTP2_TARGET_TYPE_MACRO_ENODEB_ID;
-        break;
-    case S1AP_ENB_ID_PR_homeENB_ID:
-        target.target_type = OGS_GTP2_TARGET_TYPE_HOME_ENODEB_ID;
-        break;
-    default:
-        ogs_error("Unsupported target eNB-ID type[%d]",
-                Global_ENB_ID->eNB_ID.present);
-        goto failure;
-    }
-
-    if (Global_ENB_ID->pLMNidentity.size != sizeof(plmn_id) ||
-        selected_TAI->tAC.size != 2) {
-        ogs_error("Invalid target PLMN[%d] or TAC[%d] size",
-                (int)Global_ENB_ID->pLMNidentity.size,
-                (int)selected_TAI->tAC.size);
-        goto failure;
-    }
-    memcpy(&plmn_id, Global_ENB_ID->pLMNidentity.buf, sizeof(plmn_id));
-    ogs_nas_from_plmn_id(&target.nas_plmn_id, &plmn_id);
-    target.enodeb_id = target_enb_id;
-    target.tac = (selected_TAI->tAC.buf[0] << 8) | selected_TAI->tAC.buf[1];
-
-    memset(&f_cause, 0, sizeof(f_cause));
-    switch (Cause->present) {
-    case S1AP_Cause_PR_radioNetwork:
-        f_cause.cause_type = OGS_GTP2_F_CAUSE_TYPE_RADIO_NETWORK_LAYER;
-        f_cause.value = Cause->choice.radioNetwork;
-        break;
-    case S1AP_Cause_PR_transport:
-        f_cause.cause_type = OGS_GTP2_F_CAUSE_TYPE_TRANSPORT_LAYER;
-        f_cause.value = Cause->choice.transport;
-        break;
-    case S1AP_Cause_PR_nas:
-        f_cause.cause_type = OGS_GTP2_F_CAUSE_TYPE_NAS;
-        f_cause.value = Cause->choice.nas;
-        break;
-    case S1AP_Cause_PR_protocol:
-        f_cause.cause_type = OGS_GTP2_F_CAUSE_TYPE_PROTOCOL;
-        f_cause.value = Cause->choice.protocol;
-        break;
-    default:
-        f_cause.cause_type = OGS_GTP2_F_CAUSE_TYPE_MISCELLANEOUS;
-        f_cause.value = Cause->choice.misc;
-        break;
-    }
-
-    ogs_info("Handover required : target eNB-id[0x%x] is not served by "
-            "this MME, forwarding to S10 peer MME[%s]",
-            target_enb_id, OGS_ADDR(peer->gnode.sa_list, buf));
-
-    r = mme_gtp_send_forward_relocation_request(source_ue, mme_ue, peer,
-            &target, &f_cause, Container->buf, Container->size);
-    if (r != OGS_OK) {
-        ogs_error("mme_gtp_send_forward_relocation_request() failed");
-        goto failure;
-    }
-    /* Waiting for the Forward Relocation Response (cancellable) */
-    mme_ue->s10.state = MME_S10_SRC_REQUESTED;
-    mme_ue->s10.gnode = &peer->gnode;
-    mme_ue->s10.peer_teid = 0;
-    /*
-     * Source guard: if the UE has not arrived on the target (Forward
-     * Relocation Complete Notification) in this time, the relocation is
-     * cancelled and the UE stays on this MME (mme_s10_source_abort()).
-     */
-    ogs_timer_start(mme_ue->s10.guard, MME_S10_GUARD_DURATION);
-    return;
-
-failure:
-    r = s1ap_send_handover_preparation_failure(source_ue,
-            S1AP_Cause_PR_radioNetwork,
-            S1AP_CauseRadioNetwork_ho_failure_in_target_EPC_eNB_or_target_system);
-    ogs_expect(r == OGS_OK);
-    ogs_assert(r != OGS_ERROR);
-}
-
 static void s1ap_handle_handover_required_intralte(enb_ue_t *source_ue,
                 S1AP_Cause_t *Cause, S1AP_TargetID_t *TargetID,
                 S1AP_Source_ToTarget_TransparentContainer_t *Source_ToTarget_TransparentContainer)
@@ -3463,9 +3504,16 @@ static void s1ap_handle_handover_required_intralte(enb_ue_t *source_ue,
 
     switch (TargetID->present) {
     case S1AP_TargetID_PR_targeteNB_ID:
-        ogs_s1ap_ENB_ID_to_uint32(
-            &TargetID->choice.targeteNB_ID->global_ENB_ID.eNB_ID,
-            &target_enb_id);
+        if (ogs_s1ap_ENB_ID_to_uint32(
+                    TargetID->choice.targeteNB_ID->global_ENB_ID->eNB_ID,
+                    &target_enb_id) != OGS_OK) {
+            ogs_error("Invalid or unsupported target eNB-ID");
+            r = s1ap_send_handover_preparation_failure(source_ue,
+                    S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
+            ogs_expect(r == OGS_OK);
+            ogs_assert(r != OGS_ERROR);
+            return;
+        }
         break;
     default:
         ogs_error("Not implemented(%d)", TargetID->present);
@@ -3477,7 +3525,7 @@ static void s1ap_handle_handover_required_intralte(enb_ue_t *source_ue,
     }
 
     target_enb = mme_enb_find_by_enb_id(target_enb_id);
-    if (target_enb == NULL && !mme_s10_is_enabled()) {
+    if (target_enb == NULL) {
         ogs_error("Handover required : cannot find target eNB-id[0x%x]",
                     target_enb_id);
         r = s1ap_send_handover_preparation_failure(source_ue,
@@ -3523,45 +3571,28 @@ static void s1ap_handle_handover_required_intralte(enb_ue_t *source_ue,
 
     source_ue->handover_type = S1AP_HandoverType_intralte;
 
-    /*
-     * Fresh {NH, NCC} for the target eNB (TS 33.401 7.2.8.4.3). Also on the
-     * S10 path: the pair travels to the target MME in the MM Context.
-     */
     mme_ue->nhcc++;
     ogs_kdf_nh_enb(mme_ue->kasme, mme_ue->nh, mme_ue->nh);
-
-    if (MME_S10_IS_TARGET(mme_ue) || mme_ue->s10.state ==
-            MME_S10_SRC_COMPLETING) {
-        /*
-         * The previous S10 relocation of this UE is not finished (e.g. the
-         * PGW path switch of step 16 is pending): a new handover now would
-         * mix the two procedures.
-         */
-        ogs_warn("[%s] Handover Required during S10 relocation state[%d]: "
-                "rejected", mme_ue->imsi_bcd, mme_ue->s10.state);
-        r = s1ap_send_handover_preparation_failure(source_ue,
-                S1AP_Cause_PR_radioNetwork,
-                S1AP_CauseRadioNetwork_unspecified);
-        ogs_expect(r == OGS_OK);
-        return;
-    }
-
-    /* Forwarding tunnels of a previous S10 handover still pending */
-    if (mme_ue->s10.fwd && mme_ue->s10.fwd->running)
-        mme_s10_target_forwarding_done(mme_ue);
-
-    if (target_enb == NULL) {
-        /* Target eNB belongs to another MME: relocate via S10 */
-        s1ap_handle_handover_required_s10(source_ue, mme_ue, Cause, TargetID,
-                Source_ToTarget_TransparentContainer, target_enb_id);
-        return;
-    }
 
     r = s1ap_send_handover_request(
             source_ue, target_enb, &source_ue->handover_type, Cause,
             Source_ToTarget_TransparentContainer);
+    if (r == OGS_ERROR) {
+        /*
+         * HANDOVER REQUEST could not be built or sent to the target eNB,
+         * e.g. a valid, opaque Source-ToTarget-TransparentContainer does
+         * not fit in the local 32 KiB S1AP encode buffer.  Fail the
+         * preparation towards the source with a target-side cause
+         * instead of aborting the MME.
+         */
+        ogs_error("s1ap_send_handover_request() failed");
+        r = s1ap_send_handover_preparation_failure(source_ue,
+            S1AP_Cause_PR_radioNetwork,
+            S1AP_CauseRadioNetwork_ho_failure_in_target_EPC_eNB_or_target_system);
+        ogs_expect(r == OGS_OK);
+        return;
+    }
     ogs_expect(r == OGS_OK);
-    ogs_assert(r != OGS_ERROR);
 }
 
 void s1ap_handle_handover_required(mme_enb_t *enb, ogs_s1ap_message_t *message)
@@ -3587,33 +3618,33 @@ void s1ap_handle_handover_required(mme_enb_t *enb, ogs_s1ap_message_t *message)
     ogs_assert(message);
     initiatingMessage = message->choice.initiatingMessage;
     ogs_assert(initiatingMessage);
-    HandoverRequired = &initiatingMessage->value.choice.HandoverRequired;
+    HandoverRequired = initiatingMessage->value.choice.HandoverRequired;
     ogs_assert(HandoverRequired);
 
     enb_ue_t *source_ue = NULL;
 
     ogs_debug("HandoverRequired");
-    for (i = 0; i < HandoverRequired->protocolIEs.list.count; i++) {
-        ie = HandoverRequired->protocolIEs.list.array[i];
+    for (i = 0; i < OGS_ASN_LIST_COUNT(HandoverRequired->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(HandoverRequired->protocolIEs, i);
         switch (ie->id) {
         case S1AP_ProtocolIE_ID_id_MME_UE_S1AP_ID:
-            MME_UE_S1AP_ID = &ie->value.choice.MME_UE_S1AP_ID;
+            MME_UE_S1AP_ID = ie->value.choice.MME_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_eNB_UE_S1AP_ID:
-            ENB_UE_S1AP_ID = &ie->value.choice.ENB_UE_S1AP_ID;
+            ENB_UE_S1AP_ID = ie->value.choice.ENB_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_HandoverType:
-            HandoverType = &ie->value.choice.HandoverType;
+            HandoverType = ie->value.choice.HandoverType;
             break;
         case S1AP_ProtocolIE_ID_id_Cause:
-            Cause = &ie->value.choice.Cause;
+            Cause = ie->value.choice.Cause;
             break;
         case S1AP_ProtocolIE_ID_id_TargetID:
-            TargetID = &ie->value.choice.TargetID;
+            TargetID = ie->value.choice.TargetID;
             break;
         case S1AP_ProtocolIE_ID_id_Source_ToTarget_TransparentContainer:
             Source_ToTarget_TransparentContainer =
-                &ie->value.choice.Source_ToTarget_TransparentContainer;
+                ie->value.choice.Source_ToTarget_TransparentContainer;
             break;
         default:
             break;
@@ -3655,6 +3686,21 @@ void s1ap_handle_handover_required(mme_enb_t *enb, ogs_s1ap_message_t *message)
         ogs_error("No eNB UE Context : MME_UE_S1AP_ID[%lld]",
                 (long long)*MME_UE_S1AP_ID);
         r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, NULL,
+                S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+
+    if (source_ue->enb_id != enb->id) {
+        ogs_error("MME_UE_S1AP_ID[%lld] does not belong to this eNB "
+                "[UE:eNB-ID:%llu, Message:eNB-ID:%llu]",
+                (long long)*MME_UE_S1AP_ID,
+                (unsigned long long)source_ue->enb_id,
+                (unsigned long long)enb->id);
+        r = s1ap_send_error_indication(
+                enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
                 S1AP_Cause_PR_radioNetwork,
                 S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
         ogs_expect(r == OGS_OK);
@@ -3692,6 +3738,33 @@ void s1ap_handle_handover_required(mme_enb_t *enb, ogs_s1ap_message_t *message)
         return;
     }
 
+    if (!TargetID->choice.targeteNB_ID) {
+        ogs_error("No TargetID->choice.targeteNB_ID");
+        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+
+    if (!TargetID->choice.targeteNB_ID->global_ENB_ID) {
+        ogs_error("No TargetID->choice.targeteNB_ID->global_ENB_ID");
+        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+
+    if (!TargetID->choice.targeteNB_ID->global_ENB_ID->eNB_ID) {
+        ogs_error("No TargetID->choice.targeteNB_ID->global_ENB_ID->eNB_ID");
+        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+
     if (!Source_ToTarget_TransparentContainer) {
         ogs_error("No Source_ToTarget_TransparentContainer");
         r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
@@ -3703,7 +3776,9 @@ void s1ap_handle_handover_required(mme_enb_t *enb, ogs_s1ap_message_t *message)
 
     switch (*HandoverType) {
     case S1AP_HandoverType_intralte:
-        s1ap_handle_handover_required_intralte(source_ue, Cause, TargetID, Source_ToTarget_TransparentContainer);
+        s1ap_handle_handover_required_intralte(
+                source_ue, Cause, TargetID,
+                Source_ToTarget_TransparentContainer);
         break;
     case S1AP_HandoverType_ltetoutran:
     case S1AP_HandoverType_ltetogeran:
@@ -3733,7 +3808,7 @@ void s1ap_handle_handover_request_ack(
     S1AP_HandoverRequestAcknowledgeIEs_t *ie = NULL;
     S1AP_MME_UE_S1AP_ID_t *MME_UE_S1AP_ID = NULL;
     S1AP_ENB_UE_S1AP_ID_t *ENB_UE_S1AP_ID = NULL;
-    S1AP_E_RABAdmittedList_t *E_RABAdmittedList = NULL;
+    struct S1AP_E_RABAdmittedList *E_RABAdmittedList = NULL;
     S1AP_Target_ToSource_TransparentContainer_t
         *Target_ToSource_TransparentContainer = NULL;
 
@@ -3748,25 +3823,25 @@ void s1ap_handle_handover_request_ack(
     successfulOutcome = message->choice.successfulOutcome;
     ogs_assert(successfulOutcome);
     HandoverRequestAcknowledge =
-        &successfulOutcome->value.choice.HandoverRequestAcknowledge;
+        successfulOutcome->value.choice.HandoverRequestAcknowledge;
     ogs_assert(HandoverRequestAcknowledge);
 
     ogs_debug("HandoverRequestAcknowledge");
-    for (i = 0; i < HandoverRequestAcknowledge->protocolIEs.list.count; i++) {
-        ie = HandoverRequestAcknowledge->protocolIEs.list.array[i];
+    for (i = 0; i < OGS_ASN_LIST_COUNT(HandoverRequestAcknowledge->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(HandoverRequestAcknowledge->protocolIEs, i);
         switch (ie->id) {
         case S1AP_ProtocolIE_ID_id_MME_UE_S1AP_ID:
-            MME_UE_S1AP_ID = &ie->value.choice.MME_UE_S1AP_ID;
+            MME_UE_S1AP_ID = ie->value.choice.MME_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_eNB_UE_S1AP_ID:
-            ENB_UE_S1AP_ID = &ie->value.choice.ENB_UE_S1AP_ID;
+            ENB_UE_S1AP_ID = ie->value.choice.ENB_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_E_RABAdmittedList:
-            E_RABAdmittedList = &ie->value.choice.E_RABAdmittedList;
+            E_RABAdmittedList = ie->value.choice.E_RABAdmittedList;
             break;
         case S1AP_ProtocolIE_ID_id_Target_ToSource_TransparentContainer:
             Target_ToSource_TransparentContainer =
-                &ie->value.choice.Target_ToSource_TransparentContainer;
+                ie->value.choice.Target_ToSource_TransparentContainer;
             break;
         default:
             break;
@@ -3815,6 +3890,21 @@ void s1ap_handle_handover_request_ack(
         return;
     }
 
+    if (target_ue->enb_id != enb->id) {
+        ogs_error("MME_UE_S1AP_ID[%lld] does not belong to this eNB "
+                "[UE:eNB-ID:%llu, Message:eNB-ID:%llu]",
+                (long long)*MME_UE_S1AP_ID,
+                (unsigned long long)target_ue->enb_id,
+                (unsigned long long)enb->id);
+        r = s1ap_send_error_indication(
+                enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+
     if (!E_RABAdmittedList) {
         ogs_error("No E_RABAdmittedList");
         r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
@@ -3832,11 +3922,6 @@ void s1ap_handle_handover_request_ack(
         ogs_assert(r != OGS_ERROR);
         return;
     }
-
-    /* Target side of an S10 inter-MME relocation: no source S1 context */
-    if (mme_s10_handle_handover_request_ack(target_ue, *ENB_UE_S1AP_ID,
-                E_RABAdmittedList, Target_ToSource_TransparentContainer))
-        return;
 
     source_ue = enb_ue_find_by_id(target_ue->source_ue_id);
     if (!source_ue) {
@@ -3859,28 +3944,38 @@ void s1ap_handle_handover_request_ack(
     ogs_debug("    Target : ENB_UE_S1AP_ID[%d] MME_UE_S1AP_ID[%d]",
             target_ue->enb_ue_s1ap_id, target_ue->mme_ue_s1ap_id);
 
-    target_ue->enb_ue_s1ap_id = *ENB_UE_S1AP_ID;
+    /* TS 36.413 10.4: a second acknowledge answers no request; ignore it */
+    if (target_ue->enb_ue_s1ap_id != INVALID_UE_S1AP_ID) {
+        ogs_error("Handover already acknowledged "
+                "[ENB_UE_S1AP_ID:%d, MME_UE_S1AP_ID:%d]",
+                target_ue->enb_ue_s1ap_id, target_ue->mme_ue_s1ap_id);
+        return;
+    }
 
-    for (i = 0; i < E_RABAdmittedList->list.count; i++) {
+    /* Validate all E-RABs first so a rejected ACK leaves every bearer unchanged. */
+    for (i = 0; i < OGS_ASN_LIST_COUNT(E_RABAdmittedList); i++) {
         S1AP_E_RABAdmittedItemIEs_t *item = NULL;
         S1AP_E_RABAdmittedItem_t *e_rab = NULL;
 
         mme_bearer_t *bearer = NULL;
+        ogs_ip_t ip;
 
-        item = (S1AP_E_RABAdmittedItemIEs_t *)E_RABAdmittedList->list.array[i];
+        item = OGS_ASN_LIST_GET(E_RABAdmittedList, i);
         if (!item) {
             ogs_error("No S1AP_E_RABAdmittedItemIEs_t");
-            r = s1ap_send_error_indication2(mme_ue,
+            r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID,
+                    ENB_UE_S1AP_ID,
                 S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
             ogs_expect(r == OGS_OK);
             ogs_assert(r != OGS_ERROR);
             return;
         }
 
-        e_rab = &item->value.choice.E_RABAdmittedItem;
+        e_rab = item->value.choice.E_RABAdmittedItem;
         if (!e_rab) {
             ogs_error("No E_RABAdmittedItem");
-            r = s1ap_send_error_indication2(mme_ue,
+            r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID,
+                    ENB_UE_S1AP_ID,
                 S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
             ogs_expect(r == OGS_OK);
             ogs_assert(r != OGS_ERROR);
@@ -3890,7 +3985,8 @@ void s1ap_handle_handover_request_ack(
         bearer = mme_bearer_find_by_ue_ebi(mme_ue, e_rab->e_RAB_ID);
         if (!bearer) {
             ogs_error("No Bearer [%d]", (int)e_rab->e_RAB_ID);
-            r = s1ap_send_error_indication2(mme_ue,
+            r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID,
+                    ENB_UE_S1AP_ID,
                     S1AP_Cause_PR_radioNetwork,
                     S1AP_CauseRadioNetwork_unknown_E_RAB_ID);
             ogs_expect(r == OGS_OK);
@@ -3902,13 +3998,102 @@ void s1ap_handle_handover_request_ack(
             ogs_error("Invalid e_rab->gTP_TEID.size = %d (expected %d)",
                     (int)e_rab->gTP_TEID.size,
                     (int)sizeof(bearer->enb_s1u_teid));
-            r = s1ap_send_error_indication2(mme_ue,
+            r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID,
+                    ENB_UE_S1AP_ID,
                     S1AP_Cause_PR_protocol,
                     S1AP_CauseProtocol_semantic_error);
             ogs_expect(r == OGS_OK);
             ogs_assert(r != OGS_ERROR);
             return;
         }
+
+        rv = ogs_asn_BIT_STRING_to_ip(
+                &e_rab->transportLayerAddress, &ip);
+        if (rv != OGS_OK) {
+            ogs_error("No transportLayerAddress [%d]",
+                    (int)e_rab->e_RAB_ID);
+            r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID,
+                    ENB_UE_S1AP_ID,
+                    S1AP_Cause_PR_protocol,
+                    S1AP_CauseProtocol_abstract_syntax_error_falsely_constructed_message);
+            ogs_expect(r == OGS_OK);
+            ogs_assert(r != OGS_ERROR);
+            return;
+        }
+
+        if (e_rab->dL_transportLayerAddress && e_rab->dL_gTP_TEID) {
+            if (e_rab->dL_gTP_TEID->size != sizeof(bearer->enb_dl_teid)) {
+                ogs_error("Invalid e_rab->dL_gTP_TEID.size = %d (expected %d)",
+                        (int)e_rab->dL_gTP_TEID->size,
+                        (int)sizeof(bearer->enb_dl_teid));
+                r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID,
+                    ENB_UE_S1AP_ID,
+                        S1AP_Cause_PR_protocol,
+                        S1AP_CauseProtocol_semantic_error);
+                ogs_expect(r == OGS_OK);
+                ogs_assert(r != OGS_ERROR);
+                return;
+            }
+
+            rv = ogs_asn_BIT_STRING_to_ip(
+                    e_rab->dL_transportLayerAddress, &ip);
+            if (rv != OGS_OK) {
+                ogs_error("No dL_transportLayerAddress [%d]",
+                        (int)e_rab->e_RAB_ID);
+                r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID,
+                    ENB_UE_S1AP_ID,
+                        S1AP_Cause_PR_protocol,
+                        S1AP_CauseProtocol_abstract_syntax_error_falsely_constructed_message);
+                ogs_expect(r == OGS_OK);
+                ogs_assert(r != OGS_ERROR);
+                return;
+            }
+
+        }
+
+        if (e_rab->uL_TransportLayerAddress && e_rab->uL_GTP_TEID) {
+            if (e_rab->uL_GTP_TEID->size != sizeof(bearer->enb_ul_teid)) {
+                ogs_error("Invalid e_rab->uL_GTP_TEID.size = %d (expected %d)",
+                        (int)e_rab->uL_GTP_TEID->size,
+                        (int)sizeof(bearer->enb_ul_teid));
+                r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID,
+                    ENB_UE_S1AP_ID,
+                        S1AP_Cause_PR_protocol,
+                        S1AP_CauseProtocol_semantic_error);
+                ogs_expect(r == OGS_OK);
+                ogs_assert(r != OGS_ERROR);
+                return;
+            }
+            rv = ogs_asn_BIT_STRING_to_ip(
+                    e_rab->uL_TransportLayerAddress, &ip);
+            if (rv != OGS_OK) {
+                ogs_error("No uL_transportLayerAddress [%d]",
+                        (int)e_rab->e_RAB_ID);
+                r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID,
+                    ENB_UE_S1AP_ID,
+                        S1AP_Cause_PR_protocol,
+                        S1AP_CauseProtocol_abstract_syntax_error_falsely_constructed_message);
+                ogs_expect(r == OGS_OK);
+                ogs_assert(r != OGS_ERROR);
+                return;
+            }
+
+        }
+    }
+
+    /* All tunnel endpoints are valid; apply them to the bearers. */
+    for (i = 0; i < OGS_ASN_LIST_COUNT(E_RABAdmittedList); i++) {
+        S1AP_E_RABAdmittedItemIEs_t *item = NULL;
+        S1AP_E_RABAdmittedItem_t *e_rab = NULL;
+
+        mme_bearer_t *bearer = NULL;
+
+        item = OGS_ASN_LIST_GET(E_RABAdmittedList, i);
+
+        e_rab = item->value.choice.E_RABAdmittedItem;
+
+        bearer = mme_bearer_find_by_ue_ebi(mme_ue, e_rab->e_RAB_ID);
+
         memcpy(&bearer->target_s1u_teid, e_rab->gTP_TEID.buf,
                 sizeof(bearer->target_s1u_teid));
         bearer->target_s1u_teid = be32toh(bearer->target_s1u_teid);
@@ -3918,16 +4103,7 @@ void s1ap_handle_handover_request_ack(
 
         rv = ogs_asn_BIT_STRING_to_ip(
                 &e_rab->transportLayerAddress, &bearer->target_s1u_ip);
-        if (rv != OGS_OK) {
-            ogs_error("No transportLayerAddress [%d]",
-                    (int)e_rab->e_RAB_ID);
-            r = s1ap_send_error_indication2(mme_ue,
-                    S1AP_Cause_PR_protocol,
-                    S1AP_CauseProtocol_abstract_syntax_error_falsely_constructed_message);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-            return;
-        }
+        ogs_assert(rv == OGS_OK);
 
         ogs_log_hexdump(OGS_LOG_DEBUG,
                 e_rab->transportLayerAddress.buf,
@@ -3939,17 +4115,6 @@ void s1ap_handle_handover_request_ack(
                 bearer->target_s1u_ip.addr6, OGS_IPV6_LEN);
 
         if (e_rab->dL_transportLayerAddress && e_rab->dL_gTP_TEID) {
-            if (e_rab->dL_gTP_TEID->size != sizeof(bearer->enb_dl_teid)) {
-                ogs_error("Invalid e_rab->dL_gTP_TEID.size = %d (expected %d)",
-                        (int)e_rab->dL_gTP_TEID->size,
-                        (int)sizeof(bearer->enb_dl_teid));
-                r = s1ap_send_error_indication2(mme_ue,
-                        S1AP_Cause_PR_protocol,
-                        S1AP_CauseProtocol_semantic_error);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
-                return;
-            }
             memcpy(&bearer->enb_dl_teid, e_rab->dL_gTP_TEID->buf,
                     sizeof(bearer->enb_dl_teid));
             bearer->enb_dl_teid = be32toh(bearer->enb_dl_teid);
@@ -3959,16 +4124,7 @@ void s1ap_handle_handover_request_ack(
 
             rv = ogs_asn_BIT_STRING_to_ip(
                     e_rab->dL_transportLayerAddress, &bearer->enb_dl_ip);
-            if (rv != OGS_OK) {
-                ogs_error("No dL_transportLayerAddress [%d]",
-                        (int)e_rab->e_RAB_ID);
-                r = s1ap_send_error_indication2(mme_ue,
-                        S1AP_Cause_PR_protocol,
-                        S1AP_CauseProtocol_abstract_syntax_error_falsely_constructed_message);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
-                return;
-            }
+            ogs_assert(rv == OGS_OK);
 
             ogs_log_hexdump(OGS_LOG_DEBUG,
                     e_rab->dL_transportLayerAddress->buf,
@@ -3981,32 +4137,12 @@ void s1ap_handle_handover_request_ack(
         }
 
         if (e_rab->uL_TransportLayerAddress && e_rab->uL_GTP_TEID) {
-            if (e_rab->uL_GTP_TEID->size != sizeof(bearer->enb_ul_teid)) {
-                ogs_error("Invalid e_rab->uL_GTP_TEID.size = %d (expected %d)",
-                        (int)e_rab->uL_GTP_TEID->size,
-                        (int)sizeof(bearer->enb_ul_teid));
-                r = s1ap_send_error_indication2(mme_ue,
-                        S1AP_Cause_PR_protocol,
-                        S1AP_CauseProtocol_semantic_error);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
-                return;
-            }
             memcpy(&bearer->enb_ul_teid, e_rab->uL_GTP_TEID->buf,
                     sizeof(bearer->enb_ul_teid));
             bearer->enb_ul_teid = be32toh(bearer->enb_ul_teid);
             rv = ogs_asn_BIT_STRING_to_ip(
                     e_rab->uL_TransportLayerAddress, &bearer->enb_ul_ip);
-            if (rv != OGS_OK) {
-                ogs_error("No uL_transportLayerAddress [%d]",
-                        (int)e_rab->e_RAB_ID);
-                r = s1ap_send_error_indication2(mme_ue,
-                        S1AP_Cause_PR_protocol,
-                        S1AP_CauseProtocol_abstract_syntax_error_falsely_constructed_message);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
-                return;
-            }
+            ogs_assert(rv == OGS_OK);
 
             ogs_log_hexdump(OGS_LOG_DEBUG,
                     e_rab->uL_TransportLayerAddress->buf,
@@ -4018,6 +4154,13 @@ void s1ap_handle_handover_request_ack(
                     bearer->enb_ul_ip.addr6, OGS_IPV6_LEN);
         }
     }
+
+    /*
+     * A valid ENB_UE_S1AP_ID marks this request as acknowledged.
+     * Keep it unset until validation succeeds so a rejected ACK does
+     * not cause a subsequent ACK to be discarded as a duplicate.
+     */
+    target_ue->enb_ue_s1ap_id = *ENB_UE_S1AP_ID;
 
     OGS_ASN_STORE_DATA(&mme_ue->container,
             Target_ToSource_TransparentContainer);
@@ -4054,18 +4197,18 @@ void s1ap_handle_handover_failure(mme_enb_t *enb, ogs_s1ap_message_t *message)
     ogs_assert(message);
     unsuccessfulOutcome = message->choice.unsuccessfulOutcome;
     ogs_assert(unsuccessfulOutcome);
-    HandoverFailure = &unsuccessfulOutcome->value.choice.HandoverFailure;
+    HandoverFailure = unsuccessfulOutcome->value.choice.HandoverFailure;
     ogs_assert(HandoverFailure);
 
     ogs_debug("HandoverFailure");
-    for (i = 0; i < HandoverFailure->protocolIEs.list.count; i++) {
-        ie = HandoverFailure->protocolIEs.list.array[i];
+    for (i = 0; i < OGS_ASN_LIST_COUNT(HandoverFailure->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(HandoverFailure->protocolIEs, i);
         switch (ie->id) {
         case S1AP_ProtocolIE_ID_id_MME_UE_S1AP_ID:
-            MME_UE_S1AP_ID = &ie->value.choice.MME_UE_S1AP_ID;
+            MME_UE_S1AP_ID = ie->value.choice.MME_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_Cause:
-            Cause = &ie->value.choice.Cause;
+            Cause = ie->value.choice.Cause;
             break;
         default:
             break;
@@ -4096,6 +4239,31 @@ void s1ap_handle_handover_failure(mme_enb_t *enb, ogs_s1ap_message_t *message)
         return;
     }
 
+    if (target_ue->enb_id != enb->id) {
+        ogs_error("MME_UE_S1AP_ID[%lld] does not belong to this eNB "
+                "[UE:eNB-ID:%llu, Message:eNB-ID:%llu]",
+                (long long)*MME_UE_S1AP_ID,
+                (unsigned long long)target_ue->enb_id,
+                (unsigned long long)enb->id);
+        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, NULL,
+                S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+
+    /*
+     * TS 36.413 8.4.2.2, 10.4: the acknowledge ended the Handover Resource
+     * Allocation; a HANDOVER FAILURE after it answers no request
+     */
+    if (target_ue->enb_ue_s1ap_id != INVALID_UE_S1AP_ID) {
+        ogs_error("Handover already acknowledged "
+                "[ENB_UE_S1AP_ID:%d, MME_UE_S1AP_ID:%d]",
+                target_ue->enb_ue_s1ap_id, target_ue->mme_ue_s1ap_id);
+        return;
+    }
+
     if (!Cause) {
         ogs_error("No Cause");
         r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, NULL,
@@ -4104,10 +4272,6 @@ void s1ap_handle_handover_failure(mme_enb_t *enb, ogs_s1ap_message_t *message)
         ogs_assert(r != OGS_ERROR);
         return;
     }
-
-    /* Target side of an S10 inter-MME relocation */
-    if (mme_s10_handle_handover_failure(target_ue))
-        return;
 
     source_ue = enb_ue_find_by_id(target_ue->source_ue_id);
     if (!source_ue) {
@@ -4137,6 +4301,72 @@ void s1ap_handle_handover_failure(mme_enb_t *enb, ogs_s1ap_message_t *message)
     ogs_assert(r != OGS_ERROR);
 }
 
+void s1ap_handle_error_indication(mme_enb_t *enb, ogs_s1ap_message_t *message)
+{
+    int i, r;
+
+    S1AP_InitiatingMessage_t *initiatingMessage = NULL;
+    S1AP_ErrorIndication_t *ErrorIndication = NULL;
+
+    S1AP_ErrorIndicationIEs_t *ie = NULL;
+    S1AP_MME_UE_S1AP_ID_t *MME_UE_S1AP_ID = NULL;
+
+    enb_ue_t *target_ue = NULL;
+    enb_ue_t *source_ue = NULL;
+
+    ogs_assert(enb);
+    ogs_assert(message);
+    initiatingMessage = message->choice.initiatingMessage;
+    ogs_assert(initiatingMessage);
+    ErrorIndication = initiatingMessage->value.choice.ErrorIndication;
+    ogs_assert(ErrorIndication);
+
+    ogs_warn("ErrorIndication");
+    for (i = 0; i < OGS_ASN_LIST_COUNT(ErrorIndication->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(ErrorIndication->protocolIEs, i);
+        switch (ie->id) {
+        case S1AP_ProtocolIE_ID_id_MME_UE_S1AP_ID:
+            MME_UE_S1AP_ID = ie->value.choice.MME_UE_S1AP_ID;
+            break;
+        default:
+            break;
+        }
+    }
+
+    if (!MME_UE_S1AP_ID)
+        return;
+
+    target_ue = enb_ue_find_by_mme_ue_s1ap_id(*MME_UE_S1AP_ID);
+    if (!target_ue || target_ue->enb_id != enb->id)
+        return;
+
+    /*
+     * TS 36.413 8.4.1.3: an ERROR INDICATION from a target that has not
+     * acknowledged fails the Handover Preparation
+     */
+    source_ue = enb_ue_find_by_id(target_ue->source_ue_id);
+    if (!source_ue || target_ue->enb_ue_s1ap_id != INVALID_UE_S1AP_ID)
+        return;
+
+    /* TS 36.413 10.6: the target answered its release; release it */
+    if (target_ue->ue_ctx_rel_action != S1AP_UE_CTX_REL_INVALID_ACTION) {
+        s1ap_handle_ue_context_release_action(target_ue);
+        return;
+    }
+
+    ogs_warn("    Handover preparation failed in target "
+            "[MME_UE_S1AP_ID:%d]", target_ue->mme_ue_s1ap_id);
+
+    enb_ue_source_deassociate_target(target_ue);
+    enb_ue_remove(target_ue);
+
+    r = s1ap_send_handover_preparation_failure(source_ue,
+            S1AP_Cause_PR_radioNetwork,
+            S1AP_CauseRadioNetwork_ho_failure_in_target_EPC_eNB_or_target_system);
+    ogs_expect(r == OGS_OK);
+    ogs_assert(r != OGS_ERROR);
+}
+
 void s1ap_handle_handover_cancel(mme_enb_t *enb, ogs_s1ap_message_t *message)
 {
     char buf[OGS_ADDRSTRLEN];
@@ -4159,21 +4389,21 @@ void s1ap_handle_handover_cancel(mme_enb_t *enb, ogs_s1ap_message_t *message)
     ogs_assert(message);
     initiatingMessage = message->choice.initiatingMessage;
     ogs_assert(initiatingMessage);
-    HandoverCancel = &initiatingMessage->value.choice.HandoverCancel;
+    HandoverCancel = initiatingMessage->value.choice.HandoverCancel;
     ogs_assert(HandoverCancel);
 
     ogs_debug("HandoverCancel");
-    for (i = 0; i < HandoverCancel->protocolIEs.list.count; i++) {
-        ie = HandoverCancel->protocolIEs.list.array[i];
+    for (i = 0; i < OGS_ASN_LIST_COUNT(HandoverCancel->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(HandoverCancel->protocolIEs, i);
         switch (ie->id) {
         case S1AP_ProtocolIE_ID_id_MME_UE_S1AP_ID:
-            MME_UE_S1AP_ID = &ie->value.choice.MME_UE_S1AP_ID;
+            MME_UE_S1AP_ID = ie->value.choice.MME_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_eNB_UE_S1AP_ID:
-            ENB_UE_S1AP_ID = &ie->value.choice.ENB_UE_S1AP_ID;
+            ENB_UE_S1AP_ID = ie->value.choice.ENB_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_Cause:
-            Cause = &ie->value.choice.Cause;
+            Cause = ie->value.choice.Cause;
             break;
         default:
             break;
@@ -4222,6 +4452,21 @@ void s1ap_handle_handover_cancel(mme_enb_t *enb, ogs_s1ap_message_t *message)
         return;
     }
 
+    if (source_ue->enb_id != enb->id) {
+        ogs_error("MME_UE_S1AP_ID[%lld] does not belong to this eNB "
+                "[UE:eNB-ID:%llu, Message:eNB-ID:%llu]",
+                (long long)*MME_UE_S1AP_ID,
+                (unsigned long long)source_ue->enb_id,
+                (unsigned long long)enb->id);
+        r = s1ap_send_error_indication(
+                enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+
     if (!Cause) {
         ogs_error("No Cause");
         r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
@@ -4229,40 +4474,6 @@ void s1ap_handle_handover_cancel(mme_enb_t *enb, ogs_s1ap_message_t *message)
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
         return;
-    }
-
-    /*
-     * Source side of an S10 relocation: there is no local target context.
-     * Remove the indirect tunnels on the source SGW, then acknowledge
-     * (the response handler sends Handover Cancel Acknowledge). The target
-     * MME keeps its context until Relocation Cancel is implemented.
-     */
-    {
-        mme_ue_t *s10_mme_ue = mme_ue_find_by_id(source_ue->mme_ue_id);
-        if (s10_mme_ue &&
-            (s10_mme_ue->s10.state == MME_S10_SRC_REQUESTED ||
-             s10_mme_ue->s10.state == MME_S10_SRC_FORWARDING ||
-             s10_mme_ue->s10.state == MME_S10_SRC_PREPARED)) {
-            ogs_warn("[%s] Handover Cancel during S10 relocation state[%d]: "
-                    "Relocation Cancel to the target MME",
-                    s10_mme_ue->imsi_bcd, s10_mme_ue->s10.state);
-            s10_mme_ue->s10.state = MME_S10_NONE;
-            if (s10_mme_ue->s10.guard)
-                ogs_timer_stop(s10_mme_ue->s10.guard);
-            /* TS 23.401 5.5.2.5: the target releases what it prepared */
-            r = mme_gtp_send_relocation_cancel_request(s10_mme_ue);
-            ogs_expect(r == OGS_OK);
-            if (mme_ue_have_indirect_tunnel(s10_mme_ue) == true) {
-                r = mme_gtp_send_delete_indirect_data_forwarding_tunnel_request(
-                        source_ue, s10_mme_ue,
-                        OGS_GTP_DELETE_INDIRECT_HANDOVER_CANCEL);
-                ogs_expect(r == OGS_OK);
-            } else {
-                r = s1ap_send_handover_cancel_ack(source_ue);
-                ogs_expect(r == OGS_OK);
-            }
-            return;
-        }
     }
 
     target_ue = enb_ue_find_by_id(source_ue->target_ue_id);
@@ -4315,22 +4526,22 @@ void s1ap_handle_enb_status_transfer(
     ogs_assert(message);
     initiatingMessage = message->choice.initiatingMessage;
     ogs_assert(initiatingMessage);
-    ENBStatusTransfer = &initiatingMessage->value.choice.ENBStatusTransfer;
+    ENBStatusTransfer = initiatingMessage->value.choice.ENBStatusTransfer;
     ogs_assert(ENBStatusTransfer);
 
     ogs_debug("ENBStatusTransfer");
-    for (i = 0; i < ENBStatusTransfer->protocolIEs.list.count; i++) {
-        ie = ENBStatusTransfer->protocolIEs.list.array[i];
+    for (i = 0; i < OGS_ASN_LIST_COUNT(ENBStatusTransfer->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(ENBStatusTransfer->protocolIEs, i);
         switch (ie->id) {
         case S1AP_ProtocolIE_ID_id_MME_UE_S1AP_ID:
-            MME_UE_S1AP_ID = &ie->value.choice.MME_UE_S1AP_ID;
+            MME_UE_S1AP_ID = ie->value.choice.MME_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_eNB_UE_S1AP_ID:
-            ENB_UE_S1AP_ID = &ie->value.choice.ENB_UE_S1AP_ID;
+            ENB_UE_S1AP_ID = ie->value.choice.ENB_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_eNB_StatusTransfer_TransparentContainer:
             ENB_StatusTransfer_TransparentContainer =
-                &ie->value.choice.ENB_StatusTransfer_TransparentContainer;
+                ie->value.choice.ENB_StatusTransfer_TransparentContainer;
             break;
         default:
             break;
@@ -4384,6 +4595,21 @@ void s1ap_handle_enb_status_transfer(
         return;
     }
 
+    if (source_ue->enb_id != enb->id) {
+        ogs_error("MME_UE_S1AP_ID[%lld] does not belong to this eNB "
+                "[UE:eNB-ID:%llu, Message:eNB-ID:%llu]",
+                (long long)*MME_UE_S1AP_ID,
+                (unsigned long long)source_ue->enb_id,
+                (unsigned long long)enb->id);
+        r = s1ap_send_error_indication(
+                enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+
     if (!ENB_StatusTransfer_TransparentContainer) {
         ogs_error("No ENB_StatusTransfer_TransparentContainer");
         r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
@@ -4392,11 +4618,6 @@ void s1ap_handle_enb_status_transfer(
         ogs_assert(r != OGS_ERROR);
         return;
     }
-
-    /* Source side of an S10 relocation: forward over S10 (step 10) */
-    if (mme_s10_handle_enb_status_transfer(source_ue,
-                ENB_StatusTransfer_TransparentContainer))
-        return;
 
     target_ue = enb_ue_find_by_id(source_ue->target_ue_id);
     if (!target_ue) {
@@ -4451,24 +4672,24 @@ void s1ap_handle_handover_notification(
     ogs_assert(message);
     initiatingMessage = message->choice.initiatingMessage;
     ogs_assert(initiatingMessage);
-    HandoverNotify = &initiatingMessage->value.choice.HandoverNotify;
+    HandoverNotify = initiatingMessage->value.choice.HandoverNotify;
     ogs_assert(HandoverNotify);
 
     ogs_debug("HandoverNotify");
-    for (i = 0; i < HandoverNotify->protocolIEs.list.count; i++) {
-        ie = HandoverNotify->protocolIEs.list.array[i];
+    for (i = 0; i < OGS_ASN_LIST_COUNT(HandoverNotify->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(HandoverNotify->protocolIEs, i);
         switch (ie->id) {
         case S1AP_ProtocolIE_ID_id_MME_UE_S1AP_ID:
-            MME_UE_S1AP_ID = &ie->value.choice.MME_UE_S1AP_ID;
+            MME_UE_S1AP_ID = ie->value.choice.MME_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_eNB_UE_S1AP_ID:
-            ENB_UE_S1AP_ID = &ie->value.choice.ENB_UE_S1AP_ID;
+            ENB_UE_S1AP_ID = ie->value.choice.ENB_UE_S1AP_ID;
             break;
         case S1AP_ProtocolIE_ID_id_EUTRAN_CGI:
-            EUTRAN_CGI = &ie->value.choice.EUTRAN_CGI;
+            EUTRAN_CGI = ie->value.choice.EUTRAN_CGI;
             break;
         case S1AP_ProtocolIE_ID_id_TAI:
-            TAI = &ie->value.choice.TAI;
+            TAI = ie->value.choice.TAI;
             break;
         default:
             break;
@@ -4516,6 +4737,33 @@ void s1ap_handle_handover_notification(
         return;
     }
 
+    if (target_ue->enb_id != enb->id) {
+        ogs_error("MME_UE_S1AP_ID[%lld] does not belong to this eNB "
+                "[UE:eNB-ID:%llu, Message:eNB-ID:%llu]",
+                (long long)*MME_UE_S1AP_ID,
+                (unsigned long long)target_ue->enb_id,
+                (unsigned long long)enb->id);
+        r = s1ap_send_error_indication(
+                enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unknown_mme_ue_s1ap_id);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+
+    /* TS 36.413 10.4: a target that has not acknowledged cannot notify */
+    if (target_ue->enb_ue_s1ap_id == INVALID_UE_S1AP_ID) {
+        ogs_error("Handover not acknowledged [MME_UE_S1AP_ID:%lld]",
+                (long long)*MME_UE_S1AP_ID);
+        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_protocol,
+                S1AP_CauseProtocol_message_not_compatible_with_receiver_state);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+
     if (!EUTRAN_CGI) {
         ogs_error("No EUTRAN_CGI");
         r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
@@ -4534,15 +4782,14 @@ void s1ap_handle_handover_notification(
         return;
     }
 
-    /* Target side of an S10 inter-MME relocation */
-    if (mme_s10_handle_handover_notify(target_ue, TAI, EUTRAN_CGI))
-        return;
-
     source_ue = enb_ue_find_by_id(target_ue->source_ue_id);
     if (!source_ue) {
         ogs_error("No Source UE");
-        r = s1ap_send_error_indication(enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
-                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
+        /* TS 36.413 10.4: name the procedure of the logical error */
+        r = s1ap_send_error_indication_with_diagnostics(
+                enb, MME_UE_S1AP_ID, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error,
+                ogs_s1ap_build_criticality_diagnostics(initiatingMessage, -1));
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
         return;
@@ -4707,19 +4954,19 @@ void s1ap_handle_s1_reset(
     ogs_assert(message);
     initiatingMessage = message->choice.initiatingMessage;
     ogs_assert(initiatingMessage);
-    Reset = &initiatingMessage->value.choice.Reset;
+    Reset = initiatingMessage->value.choice.Reset;
     ogs_assert(Reset);
 
     ogs_warn("Reset");
 
-    for (i = 0; i < Reset->protocolIEs.list.count; i++) {
-        ie = Reset->protocolIEs.list.array[i];
+    for (i = 0; i < OGS_ASN_LIST_COUNT(Reset->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(Reset->protocolIEs, i);
         switch (ie->id) {
         case S1AP_ProtocolIE_ID_id_Cause:
-            Cause = &ie->value.choice.Cause;
+            Cause = ie->value.choice.Cause;
             break;
         case S1AP_ProtocolIE_ID_id_ResetType:
-            ResetType = &ie->value.choice.ResetType;
+            ResetType = ie->value.choice.ResetType;
             break;
         default:
             break;
@@ -4782,7 +5029,14 @@ void s1ap_handle_s1_reset(
         ogs_warn("    S1AP_ResetType_PR_partOfS1_Interface");
 
         partOfS1_Interface = ResetType->choice.partOfS1_Interface;
-        ogs_assert(partOfS1_Interface);
+        if (!partOfS1_Interface) {
+            ogs_error("No partOfS1_Interface");
+            r = s1ap_send_error_indication(enb, NULL, NULL,
+                    S1AP_Cause_PR_protocol, S1AP_CauseProtocol_semantic_error);
+            ogs_expect(r == OGS_OK);
+            ogs_assert(r != OGS_ERROR);
+            return;
+        }
 
         if (enb->s1_reset_ack)
             ogs_pkbuf_free(enb->s1_reset_ack);
@@ -4793,21 +5047,20 @@ void s1ap_handle_s1_reset(
             return;
         }
 
-        for (i = 0; i < partOfS1_Interface->list.count; i++) {
+        for (i = 0; i < OGS_ASN_LIST_COUNT(partOfS1_Interface); i++) {
             S1AP_UE_associatedLogicalS1_ConnectionItemRes_t *ie2 = NULL;
             S1AP_UE_associatedLogicalS1_ConnectionItem_t *item = NULL;
 
             enb_ue_t *enb_ue = NULL;
             mme_ue_t *mme_ue = NULL;
 
-            ie2 = (S1AP_UE_associatedLogicalS1_ConnectionItemRes_t *)
-                partOfS1_Interface->list.array[i];
+            ie2 = OGS_ASN_LIST_GET(partOfS1_Interface, i);
             if (!ie2) {
                 ogs_error("No S1AP_UE_associatedLogicalS1_ConnectionItemRes_t");
                 continue;
             }
 
-            item = &ie2->value.choice.UE_associatedLogicalS1_ConnectionItem;
+            item = ie2->value.choice.UE_associatedLogicalS1_ConnectionItem;
             if (!item) {
                 ogs_error("No UE_associatedLogicalS1_ConnectionItem");
                 continue;
@@ -4828,6 +5081,25 @@ void s1ap_handle_s1_reset(
                     "(MME_UE_S1AP_ID[%d] ENB_UE_S1AP_ID[%d])",
                     item->mME_UE_S1AP_ID ? (int)*item->mME_UE_S1AP_ID : -1,
                     item->eNB_UE_S1AP_ID ? (int)*item->eNB_UE_S1AP_ID : -1);
+                continue;
+            }
+
+            if (enb_ue->enb_id != enb->id) {
+                ogs_error("MME_UE_S1AP_ID[%lld] does not belong to this eNB "
+                        "[UE:eNB-ID:%llu, Message:eNB-ID:%llu]",
+                        (long long)enb_ue->mme_ue_s1ap_id,
+                        (unsigned long long)enb_ue->enb_id,
+                        (unsigned long long)enb->id);
+                continue;
+            }
+
+            if (item->mME_UE_S1AP_ID && item->eNB_UE_S1AP_ID &&
+                    enb_ue->enb_ue_s1ap_id != *item->eNB_UE_S1AP_ID) {
+                ogs_error("Invalid ENB_UE_S1AP_ID[%lld] for "
+                        "MME_UE_S1AP_ID[%lld] [expected:%u]",
+                        (long long)*item->eNB_UE_S1AP_ID,
+                        (long long)enb_ue->mme_ue_s1ap_id,
+                        enb_ue->enb_ue_s1ap_id);
                 continue;
             }
 
@@ -4898,7 +5170,7 @@ void s1ap_handle_write_replace_warning_response(
     successfulOutcome = message->choice.successfulOutcome;
     ogs_assert(successfulOutcome);
     WriteReplaceWarningResponse =
-        &successfulOutcome->value.choice.WriteReplaceWarningResponse;
+        successfulOutcome->value.choice.WriteReplaceWarningResponse;
     ogs_assert(WriteReplaceWarningResponse);
 
     ogs_debug("WriteReplaceWarningResponse");
@@ -4923,7 +5195,7 @@ void s1ap_handle_kill_response(
     successfulOutcome = message->choice.successfulOutcome;
     ogs_assert(successfulOutcome);
     KillResponse =
-        &successfulOutcome->value.choice.KillResponse;
+        successfulOutcome->value.choice.KillResponse;
     ogs_assert(KillResponse);
 
     ogs_debug("KillResponse");

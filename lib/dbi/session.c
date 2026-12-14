@@ -38,19 +38,14 @@ int ogs_dbi_session_data(
 
     ogs_session_t *session = NULL;
 
-    char *supi_type = NULL;
-    char *supi_id = NULL;
-
     ogs_assert(supi);
     ogs_assert(dnn);
     ogs_assert(session_data);
 
-    supi_type = ogs_id_get_type(supi);
-    ogs_assert(supi_type);
-    supi_id = ogs_id_get_value(supi);
-    ogs_assert(supi_id);
+    query = ogs_dbi_subscriber_query(supi);
+    if (!query)
+        return OGS_ERROR;
 
-    query = BCON_NEW(supi_type, BCON_UTF8(supi_id));
 #if MONGOC_CHECK_VERSION(1, 5, 0)
     cursor = mongoc_collection_find_with_opts(
             ogs_mongoc()->collection.subscriber, query, NULL, NULL);
@@ -146,7 +141,7 @@ int ogs_dbi_session_data(
 done:
     if (found == false) {
         ogs_error("Cannot find SUPI[%s] S_NSSAI[SST:%d SD:0x%x] DNN[%s] in DB",
-                supi_id,
+                supi,
                 s_nssai ? s_nssai->sst : 0,
                 s_nssai ? s_nssai->sd.v : 0,
                 dnn);
@@ -251,6 +246,64 @@ done:
                 }
 
             }
+        } else if (!strcmp(child4_key, OGS_IPV4_FRAMED_ROUTES_STRING) &&
+            BSON_ITER_HOLDS_ARRAY(&child4_iter)) {
+            int i = 0;
+
+            /*
+             * Framed routes are subscriber data and the same field is also
+             * parsed by ogs_dbi_subscription_data() (lib/dbi/subscription.c).
+             * They are read here as well because in EPC only the PCRF can
+             * deliver them to the PGW-C: S6a and GTPv2 have no room for them,
+             * so the PCRF sends them in the Gx CCA (Framed-Route /
+             * Framed-IPv6-Route). See the comment on ogs_session_t in
+             * lib/proto/types.h.
+             *
+             * The PCF also goes through this function but does not use the
+             * result: in 5GC the SMF gets framed routes from the UDM.
+             *
+             * session_data is memset() by the caller, so there is nothing to
+             * free before allocating.
+             */
+            session->ipv4_framed_routes = ogs_calloc(
+                    OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI,
+                    sizeof(session->ipv4_framed_routes[0]));
+            ogs_assert(session->ipv4_framed_routes);
+
+            bson_iter_recurse(&child4_iter, &child5_iter);
+            while (bson_iter_next(&child5_iter) &&
+                    i < OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI) {
+                const char *route;
+
+                if (!BSON_ITER_HOLDS_UTF8(&child5_iter))
+                    continue;
+                route = bson_iter_utf8(&child5_iter, &length);
+                session->ipv4_framed_routes[i] = ogs_strndup(route, length);
+                ogs_assert(session->ipv4_framed_routes[i]);
+                i++;
+            }
+        } else if (!strcmp(child4_key, OGS_IPV6_FRAMED_ROUTES_STRING) &&
+            BSON_ITER_HOLDS_ARRAY(&child4_iter)) {
+            int i = 0;
+
+            /* Same as ipv4_framed_routes above */
+            session->ipv6_framed_routes = ogs_calloc(
+                    OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI,
+                    sizeof(session->ipv6_framed_routes[0]));
+            ogs_assert(session->ipv6_framed_routes);
+
+            bson_iter_recurse(&child4_iter, &child5_iter);
+            while (bson_iter_next(&child5_iter) &&
+                    i < OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI) {
+                const char *route;
+
+                if (!BSON_ITER_HOLDS_UTF8(&child5_iter))
+                    continue;
+                route = bson_iter_utf8(&child5_iter, &length);
+                session->ipv6_framed_routes[i] = ogs_strndup(route, length);
+                ogs_assert(session->ipv6_framed_routes[i]);
+                i++;
+            }
         } else if (!strcmp(child4_key, OGS_PCC_RULE_STRING) &&
             BSON_ITER_HOLDS_ARRAY(&child4_iter)) {
             int i, pcc_rule_index = 0;
@@ -263,7 +316,11 @@ done:
             while (bson_iter_next(&child5_iter)) {
                 ogs_pcc_rule_t *pcc_rule = NULL;
 
-                ogs_assert(pcc_rule_index < OGS_MAX_NUM_OF_PCC_RULE);
+                if (pcc_rule_index >= OGS_MAX_NUM_OF_PCC_RULE) {
+                    ogs_error("[%s] Ignore PCC Rule; max %d reached",
+                            supi, OGS_MAX_NUM_OF_PCC_RULE);
+                    break;
+                }
                 pcc_rule = &session_data->pcc_rule[pcc_rule_index];
 
                 bson_iter_recurse(&child5_iter, &child6_iter);
@@ -453,8 +510,11 @@ done:
                         while (bson_iter_next(&child7_iter)) {
                             ogs_flow_t *flow = NULL;
 
-                            ogs_assert(
-                                flow_index < OGS_MAX_NUM_OF_FLOW_IN_PCC_RULE);
+                            if (flow_index >= OGS_MAX_NUM_OF_FLOW_IN_PCC_RULE) {
+                                ogs_error("[%s] Ignore Flow; max %d reached",
+                                        supi, OGS_MAX_NUM_OF_FLOW_IN_PCC_RULE);
+                                break;
+                            }
                             flow = &pcc_rule->flow[flow_index];
 
                             bson_iter_recurse(&child7_iter, &child8_iter);
@@ -503,9 +563,6 @@ out:
     if (query) bson_destroy(query);
     if (opts) bson_destroy(opts);
     if (cursor) mongoc_cursor_destroy(cursor);
-
-    ogs_free(supi_type);
-    ogs_free(supi_id);
 
     return rv;
 }

@@ -44,7 +44,9 @@ ogs_sbi_request_t *smf_npcf_smpolicycontrol_build_create(
 
     memset(&message, 0, sizeof(message));
     message.h.method = (char *)OGS_SBI_HTTP_METHOD_POST;
-    message.h.service.name = (char *)OGS_SBI_SERVICE_NAME_NPCF_SMPOLICYCONTROL;
+    message.h.service.name =
+        OpenAPI_service_name_ToString(
+                OpenAPI_service_name_npcf_smpolicycontrol);
     message.h.api.version = (char *)OGS_SBI_API_V1;
     message.h.resource.component[0] = (char *)OGS_SBI_RESOURCE_NAME_SM_POLICIES;
 
@@ -219,19 +221,16 @@ ogs_sbi_request_t *smf_npcf_smpolicycontrol_build_create(
         SmPolicyContextData.ipv6_frame_route_list = FrameRouteList;
     }
 
-    if (OGS_SBI_FEATURES_IS_SET(sess->smpolicycontrol_features,
-                OGS_SBI_NPCF_SMPOLICYCONTROL_DN_AUTHORIZATION)) {
-        if (sess->session.ambr.uplink) {
-            SubsSessAmbr.uplink = ogs_sbi_bitrate_to_string(
-                sess->session.ambr.uplink, OGS_SBI_BITRATE_KBPS);
-        }
-        if (sess->session.ambr.downlink) {
-            SubsSessAmbr.downlink = ogs_sbi_bitrate_to_string(
-                sess->session.ambr.downlink, OGS_SBI_BITRATE_KBPS);
-        }
-        if (SubsSessAmbr.downlink || SubsSessAmbr.uplink) {
-            SmPolicyContextData.subs_sess_ambr = &SubsSessAmbr;
-        }
+    if (sess->session.ambr.uplink) {
+        SubsSessAmbr.uplink = ogs_sbi_bitrate_to_string(
+            sess->session.ambr.uplink, OGS_SBI_BITRATE_KBPS);
+    }
+    if (sess->session.ambr.downlink) {
+        SubsSessAmbr.downlink = ogs_sbi_bitrate_to_string(
+            sess->session.ambr.downlink, OGS_SBI_BITRATE_KBPS);
+    }
+    if (SubsSessAmbr.downlink || SubsSessAmbr.uplink) {
+        SmPolicyContextData.subs_sess_ambr = &SubsSessAmbr;
     }
 
     memset(&Arp, 0, sizeof(Arp));
