@@ -18,6 +18,7 @@
  */
 
 #include "pfcp-path.h"
+#include "s1ho-handler.h"
 
 static void pfcp_node_fsm_init(ogs_pfcp_node_t *node, bool try_to_associate)
 {
@@ -442,7 +443,7 @@ int sgwc_pfcp_send_session_modification_request(
     xact->local_seid = sess->sgwc_sxa_seid;
 
     ogs_list_for_each(&sess->bearer_list, bearer)
-        ogs_list_add(&xact->bearer_to_modify_list, &bearer->to_modify_node);
+        sgwc_bearer_link_to_modify(bearer, xact);
 
     return sgwc_pfcp_send_bearer_to_modify_list(sess, xact);
 }
@@ -482,7 +483,7 @@ int sgwc_pfcp_send_bearer_modification_request(
     }
     xact->local_seid = sess->sgwc_sxa_seid;
 
-    ogs_list_add(&xact->bearer_to_modify_list, &bearer->to_modify_node);
+    sgwc_bearer_link_to_modify(bearer, xact);
 
     memset(&h, 0, sizeof(ogs_pfcp_header_t));
     h.type = OGS_PFCP_SESSION_MODIFICATION_REQUEST_TYPE;

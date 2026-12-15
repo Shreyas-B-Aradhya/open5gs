@@ -31,6 +31,7 @@
 #include "mme-gn-handler.h"
 #include "mme-gtp-path.h"
 #include "mme-s11-handler.h"
+#include "mme-s10-hook.h"
 #include "mme-fd-path.h"
 #include "mme-s6a-handler.h"
 #include "mme-s13-handler.h"
@@ -98,6 +99,7 @@ void mme_state_operational(ogs_fsm_t *s, mme_event_t *e)
 
     switch (e->id) {
     case OGS_FSM_ENTRY_SIG:
+        mme_s10_send_echo_requests();
         break;
 
     case OGS_FSM_EXIT_SIG:
@@ -513,6 +515,7 @@ void mme_state_operational(ogs_fsm_t *s, mme_event_t *e)
                 /* if the bearer is not a default bearer,
                  * just remove the bearer context */
                 mme_bearer_remove(bearer);
+                mme_s10_on_dedicated_bearer_removed(mme_ue, sess);
             }
 
         } else if (OGS_FSM_CHECK(&bearer->sm, esm_state_pdn_did_disconnect)) {
@@ -679,6 +682,8 @@ void mme_state_operational(ogs_fsm_t *s, mme_event_t *e)
             break;
         case OGS_DIAM_S6A_CMD_CODE_UPDATE_LOCATION:
             ogs_debug("OGS_DIAM_S6A_CMD_CODE_UPDATE_LOCATION");
+            if (mme_s10_handle_ula_after_relocation(mme_ue, s6a_message))
+                break;
             emm_cause = mme_s6a_handle_ula(mme_ue, s6a_message);
             if (emm_cause != OGS_NAS_EMM_CAUSE_REQUEST_ACCEPTED) {
                 if (mme_ue->nas_eps.type == MME_EPS_TYPE_ATTACH_REQUEST) {
@@ -901,6 +906,11 @@ cleanup:
             break;
         }
         ogs_pkbuf_free(pkbuf);
+        break;
+
+    case MME_EVENT_S10_MESSAGE:
+    case MME_EVENT_S10_TIMER:
+        mme_s10_handle_event(e);    /* mme-s10-sm.c */
         break;
 
     case MME_EVENT_S11_TIMER:

@@ -26,6 +26,7 @@
 #include "mme-event.h"
 #include "mme-timer.h"
 #include "mme-sm.h"
+#include "mme-s10-hook.h"
 #include "unauthorized-audit.h"
 
 int nas_eps_send_to_enb(mme_ue_t *mme_ue, ogs_pkbuf_t *pkbuf)
@@ -838,6 +839,7 @@ int nas_eps_send_deactivate_bearer_context_request(
         return OGS_NOTFOUND;
     }
 
+    esm_cause = mme_s10_deactivate_esm_cause(bearer, esm_cause);
     esmbuf = esm_build_deactivate_bearer_context_request(
             bearer, esm_cause);
     if (!esmbuf) {

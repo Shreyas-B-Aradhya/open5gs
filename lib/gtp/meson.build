@@ -47,6 +47,12 @@ libgtp_sources = files('''
     v2/message.c
     v2/path.c
     v2/types.c
+
+    ogs-gtp-s10.h
+    v2/s10-message.h
+    v2/s10-types.h
+    v2/s10-message.c
+    v2/s10-types.c
 '''.split())
 
 libgtp_inc = include_directories('.')

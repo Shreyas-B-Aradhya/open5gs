@@ -24,6 +24,7 @@
 #include "mme-path.h"
 #include "mme-fd-path.h"
 #include "mme-sm.h"
+#include "mme-s10-hook.h"
 
 void mme_send_delete_session_or_update_location_request(
         enb_ue_t *enb_ue, mme_ue_t *mme_ue)
@@ -46,6 +47,8 @@ void mme_send_delete_session_or_detach(enb_ue_t *enb_ue, mme_ue_t *mme_ue)
 {
     int r, xact_count;
     ogs_assert(mme_ue);
+
+    mme_s10_release_on_detach(mme_ue);  /* ends an unfinished relocation */
 
     xact_count = mme_ue_xact_count(mme_ue, OGS_GTP_LOCAL_ORIGINATOR);
 
@@ -342,6 +345,7 @@ void mme_send_after_paging(mme_ue_t *mme_ue, bool failed)
         }
         break;
     default:
+        if (mme_s10_after_paging(mme_ue, failed)) break;    /* S10 re-anchor */
         ogs_fatal("Invalid Paging Type[%d]", mme_ue->paging.type);
         ogs_assert_if_reached();
     }

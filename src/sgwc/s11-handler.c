@@ -21,6 +21,7 @@
 #include "pfcp-path.h"
 
 #include "s11-handler.h"
+#include "s1ho-handler.h"
 
 static void gtp_sess_timeout(ogs_gtp_xact_t *xact, void *data)
 {
@@ -402,6 +403,7 @@ void sgwc_s11_handle_create_session_request(
             pgw_s5u_teid = req->bearer_contexts_to_be_created[i].
                             s5_s8_u_sgw_f_teid.data;
             ul_tunnel->remote_teid = be32toh(pgw_s5u_teid->teid);
+            sgwc_s1ho_ul_pdr_remove_gtpu_header(ul_tunnel);
 
             rv = ogs_gtp2_f_teid_to_ip(pgw_s5u_teid, &ul_tunnel->remote_ip);
             if (rv != OGS_OK) {
@@ -651,8 +653,7 @@ void sgwc_s11_handle_modify_bearer_request(
                 sess->id, current_xact,
                 (unsigned long long)current_xact->modify_flags, bearer->ebi);
 
-        ogs_list_add(&current_xact->bearer_to_modify_list,
-                        &bearer->to_modify_node);
+        sgwc_bearer_link_to_modify(bearer, current_xact);
     }
 
     if (req->user_location_information.presence == 1) {

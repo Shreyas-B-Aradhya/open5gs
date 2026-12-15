@@ -27,6 +27,7 @@
 #include "mme-path.h"
 #include "nas-path.h"
 #include "s1ap-path.h"
+#include "mme-s10-hook.h"
 
 void sgsap_handle_location_update_accept(mme_vlr_t *vlr, ogs_pkbuf_t *pkbuf)
 {
@@ -542,6 +543,8 @@ void sgsap_handle_detach_ack(mme_vlr_t *vlr, ogs_pkbuf_t *pkbuf)
     ogs_debug("    IMSI[%s]", mme_ue->imsi_bcd);
 
     enb_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
+    if (!enb_ue && mme_s10_sgsap_detach_ack_idle(mme_ue))
+        return;
     if (enb_ue)
         mme_send_delete_session_or_detach(enb_ue, mme_ue);
     else

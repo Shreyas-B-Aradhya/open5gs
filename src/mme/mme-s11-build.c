@@ -20,6 +20,7 @@
 #include "mme-context.h"
 
 #include "mme-s11-build.h"
+#include "mme-s10-hook.h"
 
 ogs_pkbuf_t *mme_s11_build_create_session_request(
         uint8_t type, mme_sess_t *sess, int create_action)
@@ -547,7 +548,8 @@ ogs_pkbuf_t *mme_s11_build_delete_session_request(
             uli_buf, OGS_GTP2_MAX_ULI_LEN);
 
     memset(&indication, 0, sizeof(ogs_gtp2_indication_t));
-    if (action == OGS_GTP_DELETE_IN_PATH_SWITCH_REQUEST) {
+    if (action == OGS_GTP_DELETE_IN_PATH_SWITCH_REQUEST ||
+        mme_s10_delete_session_scope_only(mme_ue, sess, action)) {
         indication.scope_indication = 1;
     } else {
         indication.operation_indication = 1;

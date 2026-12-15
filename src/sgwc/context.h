@@ -26,6 +26,7 @@
 
 #include "timer.h"
 #include "sgwc-sm.h"
+#include "s1ho-context.h"    /* S1 handover with SGW relocation */
 
 #ifdef __cplusplus
 extern "C" {
@@ -70,6 +71,8 @@ typedef struct sgwc_ue_s {
     ogs_list_t      sess_list;
 
     ogs_gtp_node_t  *gnode;
+
+    sgwc_s1ho_ue_t  s1ho;           /* S1 handover (s1ho-handler.c) */
 } sgwc_ue_t;
 
 #define SGWC_SESS(pfcp_sess) ogs_container_of(pfcp_sess, sgwc_sess_t, pfcp)
@@ -99,12 +102,15 @@ typedef struct sgwc_sess_s {
     ogs_pfcp_node_t *pfcp_node;
 
     ogs_pool_id_t   sgwc_ue_id;
+
+    bool            s1ho_s5_pending; /* S1 handover: S5 switched later */
 } sgwc_sess_t;
 
 typedef struct sgwc_bearer_s {
     ogs_lnode_t     lnode;
     ogs_pool_id_t   id;
     ogs_lnode_t     to_modify_node;
+    ogs_pool_id_t   to_modify_xact_id;  /* xact holding to_modify_node */
 
     uint8_t         ebi;
 

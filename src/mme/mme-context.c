@@ -20,6 +20,7 @@
 #include "ogs-sctp.h"
 
 #include "mme-context.h"
+#include "mme-s10-hook.h"
 #include "mme-event.h"
 #include "mme-timer.h"
 #include "nas-path.h"
@@ -92,6 +93,7 @@ void mme_context_init(void)
     ogs_list_init(&self.s1ap_list6);
 
     ogs_list_init(&self.sgsn_list);
+    mme_s10_context_init();
     ogs_list_init(&self.sgw_list);
     ogs_list_init(&self.pgw_list);
     ogs_list_init(&self.enb_list);
@@ -159,6 +161,7 @@ void mme_context_final(void)
     mme_csmap_remove_all();
     mme_vlr_remove_all();
     mme_sgsn_remove_all();
+    mme_s10_context_final();
     mme_hssmap_remove_all();
     mme_emerg_remove_all();
 
@@ -1686,6 +1689,8 @@ int mme_context_parse_config(void)
                         } else
                             ogs_warn("unknown key `%s`", gtpc_key);
                     }
+                } else if (mme_s10_parse_config(mme_key, &mme_iter)) {
+                    /* mme.s10, mme.s10_reanchor_apn */
                 } else if (!strcmp(mme_key, "gummei")) {
                     ogs_yaml_iter_t gummei_array, gummei_iter;
                     ogs_yaml_iter_recurse(&mme_iter, &gummei_array);
@@ -4471,6 +4476,7 @@ void mme_ue_remove(mme_ue_t *mme_ue)
     /* Delete All Timers */
     CLEAR_MME_UE_ALL_TIMERS(mme_ue);
     ogs_timer_delete(mme_ue->t3413.timer);
+    mme_s10_ue_remove(mme_ue);
     ogs_timer_delete(mme_ue->t3422.timer);
     ogs_timer_delete(mme_ue->t3450.timer);
     ogs_timer_delete(mme_ue->t3460.timer);
@@ -5176,6 +5182,8 @@ int mme_ue_xact_count(mme_ue_t *mme_ue, uint8_t org)
 void enb_ue_associate_mme_ue(enb_ue_t *enb_ue, mme_ue_t *mme_ue)
 {
     mme_enb_t *enb_obj = NULL;
+
+    mme_s10_on_new_s1_context(enb_ue, mme_ue);
 
     ogs_assert(mme_ue);
     ogs_assert(enb_ue);

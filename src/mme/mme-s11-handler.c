@@ -31,6 +31,7 @@
 
 #include "mme-s11-build.h"
 #include "mme-s11-handler.h"
+#include "mme-s10-hook.h"
 
 static uint8_t esm_cause_from_gtp(uint8_t gtp_cause)
 {
@@ -192,6 +193,9 @@ static void mme_s11_create_session_fail(
 
     ogs_assert(mme_ue);
 
+    if (mme_s10_create_session_fail(mme_ue, create_action, reason))
+        return;
+
     if (reason)
         ogs_error("[%s] CreateSessionResponse failure: %s [Cause:%d]",
                 mme_ue->imsi_bcd, reason, fail_cause);
@@ -345,6 +349,7 @@ void mme_s11_handle_create_session_response(
     }
 
     switch (create_action) {
+    case OGS_GTP_CREATE_IN_S10_HANDOVER: /* S10: PAA/S5C from the source MME */
     case OGS_GTP_CREATE_IN_PATH_SWITCH_REQUEST:
         /* No need for PAA or S5C TEID in PathSwitchRequest */
         break;
@@ -634,6 +639,8 @@ void mme_s11_handle_create_session_response(
             ogs_assert(r != OGS_ERROR);
         );
 
+    } else if (mme_s10_create_session_done(enb_ue, mme_ue, create_action)) {
+        /* S10 relocation, step 4a (mme-s10-hook.c) */
     } else {
         ogs_fatal("Invalid Create Session Action[%d]", create_action);
         ogs_assert_if_reached();
@@ -782,6 +789,7 @@ void mme_s11_handle_modify_bearer_response(
         ogs_assert(r != OGS_ERROR);
         break;
     default:
+        mme_s10_modify_bearer_done(enb_ue, mme_ue, modify_action);
         break;
     }
 }
@@ -883,6 +891,9 @@ void mme_s11_handle_delete_session_response(
 
     ogs_debug("    MME_S11_TEID[%d] SGW_S11_TEID[%d]",
             mme_ue->mme_s11_teid, source_ue->sgw_s11_teid);
+
+    if (mme_s10_delete_session_done(mme_ue, action))
+        return;
 
     if (action == OGS_GTP_DELETE_NO_ACTION) {
         /* No Action to be taken after sessions are deleted during
@@ -1960,6 +1971,11 @@ void mme_s11_handle_create_indirect_data_forwarding_tunnel_response(
         ogs_error("MME-UE Context has already been removed");
         return;
     }
+
+    if (mme_s10_create_indirect_tunnel_response(
+                source_ue, mme_ue, mme_ue_from_teid, rsp))
+        return;
+
     if (!source_ue) {
         ogs_error("ENB(Source)-S1 Context has already been removed");
         return;
@@ -2115,6 +2131,10 @@ void mme_s11_handle_delete_indirect_data_forwarding_tunnel_response(
         ogs_error("MME-UE Context has already been removed");
         return;
     }
+
+    if (mme_s10_delete_indirect_tunnel_response(mme_ue, action, rsp))
+        return;
+
     sgw_ue = sgw_ue_find_by_id(mme_ue->sgw_ue_id);
     ogs_assert(sgw_ue);
 

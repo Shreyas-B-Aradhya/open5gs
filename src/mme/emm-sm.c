@@ -34,6 +34,7 @@
 #include "mme-gtp-path.h"
 #include "mme-path.h"
 #include "mme-sm.h"
+#include "mme-s10-hook.h"
 
 #undef OGS_LOG_DOMAIN
 #define OGS_LOG_DOMAIN __emm_log_domain
@@ -1140,6 +1141,7 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
             break;
 
         default:
+            if (mme_s10_handle_emm_message(mme_ue, e, message)) break;
             ogs_warn("Unknown message[%d]", message->emm.h.message_type);
         }
         break;

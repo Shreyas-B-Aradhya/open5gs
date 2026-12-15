@@ -20,6 +20,7 @@
 #include <yaml.h>
 
 #include "context.h"
+#include "s1ho-handler.h"
 
 static sgwc_context_t self;
 
@@ -639,6 +640,8 @@ int sgwc_bearer_remove(sgwc_bearer_t *bearer)
     ogs_assert(sess);
 
     ogs_list_remove(&sess->bearer_list, bearer);
+
+    sgwc_bearer_unlink_to_modify(bearer);
 
     sgwc_tunnel_remove_all(bearer);
 

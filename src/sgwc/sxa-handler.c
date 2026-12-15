@@ -20,6 +20,7 @@
 #include "pfcp-path.h"
 #include "gtp-path.h"
 #include "sxa-handler.h"
+#include "s1ho-handler.h"
 
 static uint8_t gtp_cause_from_pfcp(uint8_t pfcp_cause)
 {
@@ -354,6 +355,10 @@ void sgwc_sxa_handle_session_establishment_response(
         create_session_request->indication_flags.len) {
         indication = create_session_request->indication_flags.data;
     }
+
+    if (sgwc_s1ho_handle_session_establishment(sess, s11_xact,
+                create_session_request, indication, pgw_s5c_teid))
+        return;
 
     if (indication && indication->operation_indication) {
         ogs_gtp2_message_t send_message;
@@ -1230,6 +1235,11 @@ void sgwc_sxa_handle_session_modification_response(
                     gtp_req->indication_flags.len) {
                     indication = gtp_req->indication_flags.data;
                 }
+
+                /* S1 handover with SGW relocation: now the S5 path (step
+                 * 16a), answered in sgwc_s1ho_handle_s5_modify_bearer_response() */
+                if (sgwc_s1ho_send_s5_modify_bearer_requests(sgwc_ue, s11_xact))
+                    return;
 
                 if (indication && indication->handover_indication) {
                     recv_message->h.type = OGS_GTP2_MODIFY_BEARER_REQUEST_TYPE;

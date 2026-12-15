@@ -25,6 +25,7 @@
 #include "mme-path.h"
 #include "s1ap-path.h"
 #include "mme-s11-build.h"
+#include "mme-s10-hook.h"
 #include "mme-sm.h"
 
 static void _gtpv1v2_c_recv_cb(short when, ogs_socket_t fd, void *data)
@@ -71,6 +72,8 @@ static void _gtpv1v2_c_recv_cb(short when, ogs_socket_t fd, void *data)
         e->gnode = &sgsn->gnode;
         break;
     case 2:
+        e = mme_s10_gtp_recv_event(&from);  /* from an S10 peer MME */
+        if (e) break;
         sgw = mme_sgw_find_by_addr(&from);
         if (!sgw) {
             ogs_error("Unknown SGW : %s", OGS_ADDR(&from, buf));
@@ -171,6 +174,9 @@ static void timeout(ogs_gtp_xact_t *xact, void *data)
     ogs_assert(mme_ue);
     enb_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
 
+    if (mme_s10_gtp_timeout(xact, mme_ue, enb_ue, type))
+        return;
+
     switch (type) {
     case OGS_GTP2_DELETE_SESSION_REQUEST_TYPE:
         if (xact->delete_action ==
@@ -262,6 +268,8 @@ int mme_gtp_open(void)
                 &sgsn->gnode);
         ogs_assert(rv == OGS_OK);
     }
+
+    mme_s10_gtp_open();
 
     return OGS_OK;
 }

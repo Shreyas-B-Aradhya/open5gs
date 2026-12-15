@@ -21,6 +21,7 @@
 #include "pfcp-path.h"
 
 #include "s5c-handler.h"
+#include "s1ho-handler.h"
 
 static void bearer_timeout(ogs_gtp_xact_t *xact, void *data)
 {
@@ -397,6 +398,9 @@ void sgwc_s5c_handle_modify_bearer_response(
 
     rv = ogs_gtp_xact_commit(s5c_xact);
     ogs_expect(rv == OGS_OK);
+
+    if (sgwc_s1ho_handle_s5_modify_bearer_response(sess, s5c_xact, rsp))
+        return;
 
     if (!s11_xact) {
         ogs_error("No S11 Transaction (assoc_xact_id=%u)",

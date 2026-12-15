@@ -20,6 +20,7 @@
 
 #include "ogs-gtp.h"
 #include "ogs-app.h"
+#include "ogs-gtp-s10.h"
 
 typedef enum {
     GTP_XACT_UNKNOWN_STAGE,
@@ -1232,6 +1233,8 @@ static ogs_gtp_xact_stage_t ogs_gtp2_xact_get_stage(uint8_t type, uint32_t xid)
         break;
 
     default:
+        stage = ogs_gtp2_s10_xact_get_stage(type);  /* S10: s10-message.c */
+        if (stage != GTP_XACT_UNKNOWN_STAGE) break;
         ogs_error("Not implemented GTPv2 Message Type(%d)", type);
         break;
     }

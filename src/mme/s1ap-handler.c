@@ -30,6 +30,7 @@
 #include "mme-s11-build.h"
 #include "s1ap-build.h"
 #include "s1ap-handler.h"
+#include "mme-s10-hook.h"
 
 #include "mme-path.h"
 #include "mme-sm.h"
@@ -2401,6 +2402,9 @@ void s1ap_handle_ue_context_release_request(
         return;
     }
 
+    if (mme_s10_handle_ue_context_release_request(enb_ue, Cause))
+        return;
+
     enb_ue->relcause.group = Cause->present;
     enb_ue->relcause.cause = (int)Cause->choice.radioNetwork;
     mme_send_release_access_bearer_or_ue_context_release(enb_ue);
@@ -2620,7 +2624,9 @@ void s1ap_handle_ue_context_release_action(enb_ue_t *enb_ue)
         else
             ogs_error("No UE(mme-ue) context");
 
+        mme_s10_before_s1_normal_release(enb_ue, mme_ue);
         enb_ue_remove(enb_ue);
+        mme_s10_on_s1_normal_release(mme_ue);
         break;
     case S1AP_UE_CTX_REL_UE_CONTEXT_REMOVE:
         ogs_debug("    Action: UE context remove");
@@ -3818,6 +3824,9 @@ static void s1ap_handle_handover_required_intralte(enb_ue_t *source_ue,
     }
 
     target_enb = mme_enb_find_by_enb_id(target_enb_id);
+    if (mme_s10_handle_handover_required(source_ue, target_enb, target_enb_id,
+                Cause, TargetID, Source_ToTarget_TransparentContainer))
+        return;
     if (target_enb == NULL) {
         ogs_error("Handover required : cannot find target eNB-id[0x%x]",
                     target_enb_id);
@@ -4216,6 +4225,11 @@ void s1ap_handle_handover_request_ack(
         return;
     }
 
+    /* Target side of an S10 inter-MME relocation: no source S1 context */
+    if (mme_s10_handle_handover_request_ack(target_ue, *ENB_UE_S1AP_ID,
+                E_RABAdmittedList, Target_ToSource_TransparentContainer))
+        return;
+
     source_ue = enb_ue_find_by_id(target_ue->source_ue_id);
     if (!source_ue) {
         ogs_error("No Source UE");
@@ -4566,6 +4580,10 @@ void s1ap_handle_handover_failure(mme_enb_t *enb, ogs_s1ap_message_t *message)
         return;
     }
 
+    /* Target side of an S10 inter-MME relocation */
+    if (mme_s10_handle_handover_failure(target_ue))
+        return;
+
     source_ue = enb_ue_find_by_id(target_ue->source_ue_id);
     if (!source_ue) {
         ogs_error("No Source UE");
@@ -4769,6 +4787,10 @@ void s1ap_handle_handover_cancel(mme_enb_t *enb, ogs_s1ap_message_t *message)
         return;
     }
 
+    /* Source side of an S10 relocation: Relocation Cancel to the target */
+    if (mme_s10_handle_handover_cancel(source_ue))
+        return;
+
     target_ue = enb_ue_find_by_id(source_ue->target_ue_id);
     if (!target_ue) {
         ogs_error("No Target UE");
@@ -4911,6 +4933,11 @@ void s1ap_handle_enb_status_transfer(
         ogs_assert(r != OGS_ERROR);
         return;
     }
+
+    /* Source side of an S10 relocation: forward over S10 (step 10) */
+    if (mme_s10_handle_enb_status_transfer(source_ue,
+                ENB_StatusTransfer_TransparentContainer))
+        return;
 
     target_ue = enb_ue_find_by_id(source_ue->target_ue_id);
     if (!target_ue) {
@@ -5074,6 +5101,10 @@ void s1ap_handle_handover_notification(
         ogs_assert(r != OGS_ERROR);
         return;
     }
+
+    /* Target side of an S10 inter-MME relocation */
+    if (mme_s10_handle_handover_notify(target_ue, TAI, EUTRAN_CGI))
+        return;
 
     source_ue = enb_ue_find_by_id(target_ue->source_ue_id);
     if (!source_ue) {

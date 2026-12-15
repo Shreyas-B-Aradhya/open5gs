@@ -30,6 +30,7 @@
 #include "ogs-app.h"
 #include "ogs-sctp.h"
 #include "metrics.h"
+#include "mme-s10-context.h"   /* S10 inter-MME handover types */
 
 /* S1AP */
 #include "S1AP_Cause.h"
@@ -112,6 +113,7 @@ typedef struct mme_context_s {
     mme_sgw_t       *sgw;           /* Iterator for SGW round-robin */
 
     ogs_list_t      sgsn_list;       /* SGW GTPv1C Client List */
+    mme_s10_config_t s10;            /* S10 peer MMEs (mme-s10-context.c) */
 
     ogs_list_t      pgw_list;       /* PGW GTPC Client List */
     ogs_sockaddr_t  *pgw_addr;      /* First IPv4 Address Selected */
@@ -945,6 +947,8 @@ struct mme_ue_s {
     /* S1AP Transparent Container */
     OCTET_STRING_t  container;
 
+    mme_s10_ue_t    s10;            /* S10 inter-MME handover */
+
     /* GTP Request/Response Counter */
 #define GTP_COUNTER_CLEAR(__mME, __tYPE) \
         do { \
@@ -1044,6 +1048,8 @@ typedef struct mme_sess_s {
     uint32_t        pgw_s5c_teid;
     ogs_ip_t        pgw_s5c_ip;
 
+    mme_s10_sess_t  s10;            /* S10 inter-MME handover */
+
     /* PDN Connectivity Request */
     ogs_nas_request_type_t ue_request_type;
 
@@ -1133,6 +1139,8 @@ typedef struct mme_bearer_s {
     ogs_ip_t        sgw_s1u_ip;
     uint32_t        pgw_s5u_teid;
     ogs_ip_t        pgw_s5u_ip;
+
+    mme_s10_bearer_t s10;               /* S10 inter-MME handover */
 
     uint32_t        target_s1u_teid;    /* Target S1U TEID from HO-Req-Ack */
     ogs_ip_t        target_s1u_ip;      /* Target S1U ADDR from HO-Req-Ack */

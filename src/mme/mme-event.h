@@ -54,6 +54,9 @@ typedef enum {
     MME_EVENT_GN_MESSAGE,
     MME_EVENT_GN_TIMER,
 
+    MME_EVENT_S10_MESSAGE,      /* S10 inter-MME handover */
+    MME_EVENT_S10_TIMER,
+
     MAX_NUM_OF_MME_EVENT,
 
 } mme_event_e;
